@@ -1,0 +1,573 @@
+"""Behavior tests for backend API, PostgreSQL repository, Windows pull agent, and Google Drive ACLs."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+
+import httpx
+from fastapi.testclient import TestClient
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = BACKEND_ROOT.parent
+for p in (str(BACKEND_ROOT), str(REPO_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from app.auth import AuthError, create_session_token, exchange_google_code, verify_session_token  # noqa: E402
+from app.config import Settings  # noqa: E402
+from app.db.postgres import PostgresJobRepository  # noqa: E402
+from app.db.repository import InMemoryJobRepository  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.models import JobRecord, JobStatus  # noqa: E402
+from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, safe_extract_tar  # noqa: E402
+from app.runner import build_worker_router, sign_tencent_tc3_headers  # noqa: E402
+from app.storage import LocalDiskStorage, UploadTarget, WorkerIoBinding  # noqa: E402
+from worker.dispatch import (  # noqa: E402
+    GcpBatchConfig,
+    GcpBatchDispatcher,
+    TargetUnavailableError,
+    TencentSpotConfig,
+    TencentSpotDispatcher,
+    WorkerRouter,
+)
+
+VALID_COURT = {
+    "normalized": True,
+    "polygon": [[0.2, 0.45], [0.8, 0.45], [0.95, 0.95], [0.05, 0.95]],
+    "net": [[0.3, 0.6], [0.85, 0.65]],
+}
+
+
+def _make_sample_result_tar(tar_path: Path, *, stem: str = "match") -> Path:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "detect").mkdir()
+        (root / "plays").mkdir()
+        (root / "court.json").write_text(json.dumps(VALID_COURT), encoding="utf-8")
+        (root / "detect" / f"{stem}_poses.npz").write_bytes(b"npz-bytes")
+        (root / "detect" / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
+        (root / "plays" / f"{stem}_plays.mp4").write_bytes(b"reel-mp4")
+        (root / "plays" / f"{stem}_play1_motion_candidate.mp4").write_bytes(b"clip1-mp4")
+        (root / "plays" / f"{stem}_plays.json").write_text("{}", encoding="utf-8")
+        (root / "plays" / "review.html").write_text("<html>ok</html>", encoding="utf-8")
+        manifest = {
+            "schema_version": 1,
+            "job_id": "test-job",
+            "reel": f"plays/{stem}_plays.mp4",
+            "clips": [f"plays/{stem}_play1_motion_candidate.mp4"],
+            "review_html": "plays/review.html",
+            "plays_json": f"plays/{stem}_plays.json",
+            "poses_npz": f"detect/{stem}_poses.npz",
+            "highlights_json": f"detect/{stem}_highlights.json",
+            "court_json": "court.json",
+            "files": [
+                {"path": "court.json", "size_bytes": 1, "sha256": "x"},
+                {"path": f"detect/{stem}_poses.npz", "size_bytes": 9, "sha256": "x"},
+                {"path": f"plays/{stem}_plays.mp4", "size_bytes": 8, "sha256": "x"},
+                {"path": f"plays/{stem}_play1_motion_candidate.mp4", "size_bytes": 9, "sha256": "x"},
+                {"path": "plays/review.html", "size_bytes": 15, "sha256": "x"},
+            ],
+        }
+        (root / "worker_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with tarfile.open(tar_path, mode="w") as archive:
+            for item in root.rglob("*"):
+                if item.is_file():
+                    archive.add(item, arcname=str(item.relative_to(root)))
+    return tar_path
+
+
+class _FakeCloudParStorage:
+    mode = "oci"
+
+    def __init__(self, tmp_dir: Path) -> None:
+        self.tmp_dir = tmp_dir
+        self.cleaned: list[tuple[str | None, str | None]] = []
+        self.result_tars: dict[str, Path] = {}
+
+    def prepare_upload(self, job_id: str, video_name: str) -> UploadTarget:
+        key = f"jobs/{job_id}/input/{video_name}"
+        return UploadTarget(
+            storage_key=key,
+            upload_url=f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/UP_TOK/n/ns/b/buf/o/{key}",
+        )
+
+    def prepare_worker_io(self, *, job_id: str, input_key: str | None, video_name: str, remote_worker: bool) -> WorkerIoBinding:
+        result_key = f"jobs/{job_id}/result.tar"
+        return WorkerIoBinding(
+            input_par_url=(
+                f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/IN_TOK/n/ns/b/buf/o/{input_key}"
+                if input_key
+                else None
+            ),
+            result_key=result_key,
+            result_par_url=f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/OUT_TOK/n/ns/b/buf/o/{result_key}",
+        )
+
+    def get_preview_source(self, input_key: str) -> str:
+        return f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/PRE_TOK/n/ns/b/buf/o/{input_key}"
+
+    def preview_file_path(self, job_id: str) -> Path:
+        return self.tmp_dir / f"{job_id}.jpg"
+
+    def materialize_result_tar(self, result_key: str, dest_tar: Path) -> Path:
+        src = self.result_tars[result_key]
+        dest_tar.write_bytes(src.read_bytes())
+        return dest_tar
+
+    def cleanup_job_temp(self, *, input_key: str | None, result_key: str | None) -> None:
+        self.cleaned.append((input_key, result_key))
+
+
+class PostgresRepositorySqlTests(unittest.TestCase):
+    def test_postgres_repo_uses_skip_locked_and_clears_worker_env_on_claim(self) -> None:
+        executed: list[tuple[str, tuple | None]] = []
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                executed.append((sql, params))
+
+            def fetchone(self):
+                last_sql = executed[-1][0]
+                if "FOR UPDATE SKIP LOCKED" in last_sql:
+                    return ("job-99", {"JOB_ID": "job-99", "RESULT_PAR_URL": "https://example.com/p/tok/o/r.tar"})
+                if "ON CONFLICT (worker_id)" in last_sql:
+                    return ("win-1", "windows", "cuda:0", "RTX 4060 Ti", "Windows", datetime.now(timezone.utc))
+                if "SELECT 1 FROM worker_heartbeats" in last_sql:
+                    return (1,)
+                return None
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self) -> None:
+                return None
+
+        class FakePool:
+            def connection(self):
+                return FakeConn()
+
+            def close(self) -> None:
+                return None
+
+        repo = PostgresJobRepository("postgresql://unused", pool=FakePool())
+        repo.init_schema()
+        self.assertIn("CREATE TABLE IF NOT EXISTS jobs", executed[0][0])
+        self.assertIn("CREATE TABLE IF NOT EXISTS worker_heartbeats", executed[0][0])
+
+        claimed = repo.claim_next_queued_job("windows", "win-1")
+        self.assertIsNotNone(claimed)
+        job_id, env = claimed
+        self.assertEqual(job_id, "job-99")
+        self.assertEqual(env["JOB_ID"], "job-99")
+        claim_sql = executed[-1][0]
+        self.assertIn("FOR UPDATE SKIP LOCKED", claim_sql)
+        self.assertIn("worker_env = NULL", claim_sql)
+
+        hb = repo.upsert_heartbeat("win-1", target="windows", device="cuda:0", gpu_name="RTX 4060 Ti")
+        self.assertEqual(hb.worker_id, "win-1")
+        self.assertTrue(repo.has_online_worker("windows", ttl_s=90.0))
+
+
+class AuthAndSecurityTests(unittest.TestCase):
+    def test_session_token_tamper_expiry_and_allowlist_checks(self) -> None:
+        secret = "super-secret-signing-key"
+        allowed = frozenset({"owner@example.com", "friend@example.com"})
+        token = create_session_token(email="friend@example.com", name="Friend", secret=secret, ttl_s=3600, now=1000)
+
+        sess = verify_session_token(token, secret=secret, owner_email="owner@example.com", allowed_emails=allowed, now=1500)
+        self.assertEqual(sess.email, "friend@example.com")
+        self.assertFalse(sess.is_owner)
+
+        # Tampered signature fails
+        with self.assertRaises(AuthError):
+            verify_session_token(token[:-2] + "aa", secret=secret, owner_email="owner@example.com", allowed_emails=allowed, now=1500)
+
+        # Expired token fails
+        with self.assertRaises(AuthError):
+            verify_session_token(token, secret=secret, owner_email="owner@example.com", allowed_emails=allowed, now=5000)
+
+        # Removed from allowlist fails
+        with self.assertRaises(AuthError):
+            verify_session_token(
+                token,
+                secret=secret,
+                owner_email="owner@example.com",
+                allowed_emails=frozenset({"owner@example.com"}),
+                now=1500,
+            )
+
+    def test_google_oauth_exchange_requires_verified_allowlisted_email(self) -> None:
+        settings = Settings.from_env({
+            "AUTH_MODE": "google",
+            "OWNER_EMAIL": "owner@example.com",
+            "ALLOWED_EMAILS": "owner@example.com,friend@example.com",
+            "GOOGLE_OAUTH_CLIENT_ID": "cid",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "csec",
+            "PUBLIC_BASE_URL": "https://hl.example.com",
+        })
+
+        def make_client(profile: dict) -> httpx.Client:
+            def handler(request: httpx.Request) -> httpx.Response:
+                if "oauth2.googleapis.com/token" in str(request.url):
+                    return httpx.Response(200, json={"access_token": "tok"})
+                return httpx.Response(200, json=profile)
+
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        ok_session = exchange_google_code(
+            settings,
+            code="abc",
+            http_client=make_client({"email": "friend@example.com", "email_verified": True, "name": "Min"}),
+        )
+        self.assertEqual(ok_session.email, "friend@example.com")
+        self.assertFalse(ok_session.is_owner)
+
+        with self.assertRaises(AuthError):
+            exchange_google_code(
+                settings,
+                code="abc",
+                http_client=make_client({"email": "friend@example.com", "email_verified": False}),
+            )
+
+        with self.assertRaises(AuthError):
+            exchange_google_code(
+                settings,
+                code="abc",
+                http_client=make_client({"email": "stranger@example.com", "email_verified": True}),
+            )
+
+    def test_safe_extract_tar_blocks_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evil_tar = root / "evil.tar"
+            payload = root / "x.txt"
+            payload.write_text("pwn", encoding="utf-8")
+            with tarfile.open(evil_tar, "w") as archive:
+                archive.add(payload, arcname="../escape.txt")
+            with self.assertRaises(ValueError):
+                safe_extract_tar(evil_tar, root / "dest")
+
+    def test_tencent_tc3_signature_format(self) -> None:
+        headers = sign_tencent_tc3_headers(
+            secret_id="AKIDtest",
+            secret_key="SECRETtest",
+            service="cvm",
+            host="cvm.tencentcloudapi.com",
+            action="RunInstances",
+            version="2017-03-12",
+            region="ap-seoul",
+            payload_json='{"InstanceCount":1}',
+            timestamp=1700000000,
+        )
+        self.assertTrue(headers["Authorization"].startswith("TC3-HMAC-SHA256 Credential=AKIDtest/2023-11-14/cvm/tc3_request"))
+        self.assertEqual(headers["X-TC-Action"], "RunInstances")
+        self.assertEqual(headers["X-TC-Region"], "ap-seoul")
+
+
+class GoogleDrivePublisherTests(unittest.TestCase):
+    def test_private_drive_folder_grants_reader_only_when_requester_not_owner(self) -> None:
+        settings = Settings.from_env({
+            "OWNER_EMAIL": "owner@example.com",
+            "PUBLISHER_MODE": "gdrive",
+            "GDRIVE_CLIENT_ID": "gd-cid",
+            "GDRIVE_CLIENT_SECRET": "gd-csec",
+            "GDRIVE_REFRESH_TOKEN": "gd-refresh",
+            "GDRIVE_ROOT_FOLDER_ID": "root-folder-123",
+        })
+
+        def run_for_requester(requester_email: str) -> tuple[dict, list[dict]]:
+            permission_calls: list[dict] = []
+            counter = [0]
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if "oauth2.googleapis.com/token" in url:
+                    return httpx.Response(200, json={"access_token": "drive-access-tok"})
+                if "/permissions" in url:
+                    self.assertIn("sendNotificationEmail=false", url)
+                    permission_calls.append(json.loads(request.content.decode("utf-8")))
+                    return httpx.Response(200, json={"id": "perm-1"})
+                if "upload/drive/v3/files" in url and request.method == "POST":
+                    counter[0] += 1
+                    return httpx.Response(200, headers={"Location": f"https://upload.example.com/session/{counter[0]}"})
+                if "upload.example.com/session/" in url and request.method == "PUT":
+                    fid = f"file-{counter[0]}"
+                    return httpx.Response(200, json={"id": fid, "webViewLink": f"https://drive.google.com/file/d/{fid}/view"})
+                if "drive/v3/files" in url and request.method == "POST":
+                    meta = json.loads(request.content.decode("utf-8"))
+                    self.assertEqual(meta["parents"], ["root-folder-123"])
+                    return httpx.Response(200, json={"id": "folder-99", "webViewLink": "https://drive.google.com/drive/folders/folder-99"})
+                raise AssertionError(f"Unexpected Drive HTTP call: {request.method} {url}")
+
+            client = httpx.Client(transport=httpx.MockTransport(handler))
+            pub = GoogleDrivePublisher(settings, http_client=client)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                tar_path = _make_sample_result_tar(tmp_path / "result.tar")
+                job = JobRecord(
+                    id="abcdef123456",
+                    requester_email=requester_email,
+                    title="Sunday Doubles",
+                    source_type="upload",
+                    video_name="match.mp4",
+                )
+                _, result = pub.publish(job, tar_path, tmp_path / "work")
+            return result, permission_calls
+
+        # Friend request: owner keeps ownership + friend gets single folder reader permission
+        friend_res, friend_perms = run_for_requester("friend@example.com")
+        self.assertEqual(len(friend_perms), 1)
+        self.assertEqual(
+            friend_perms[0],
+            {"type": "user", "role": "reader", "emailAddress": "friend@example.com"},
+        )
+        self.assertEqual(friend_res["shared_with"], ["owner@example.com", "friend@example.com"])
+        self.assertEqual(friend_res["folder_id"], "folder-99")
+        self.assertIsNotNone(friend_res["reel_url"])
+        self.assertIsNotNone(friend_res["poses_url"])
+
+        # Owner request: no redundant permissions.create call
+        owner_res, owner_perms = run_for_requester("owner@example.com")
+        self.assertEqual(owner_perms, [])
+        self.assertEqual(owner_res["shared_with"], ["owner@example.com"])
+
+
+class BackendApiEndToEndTests(unittest.TestCase):
+    def test_local_mode_upload_preview_court_validation_run_and_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "yolo11s-pose.pt").write_bytes(b"pose")
+
+            settings = Settings.from_env({
+                "AUTH_MODE": "local",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "local",
+                "LOCAL_DATA_DIR": str(data_dir),
+                "HIGHLIGHT_MODELS_DIR": str(models_dir),
+                "LOCAL_WORKER_DEVICE": "mps",
+                "OWNER_EMAIL": "owner@example.com",
+            })
+            repo = InMemoryJobRepository()
+
+            def fake_worker_cli(cmd: list[str]) -> None:
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                stem = Path(cmd[3]).stem
+                if cmd[2] == "highlight.detect":
+                    (out_dir / f"{stem}_poses.npz").write_bytes(b"npz-local")
+                    (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
+                elif cmd[2] == "highlight.plays":
+                    (out_dir / f"{stem}_plays.mp4").write_bytes(b"reel-local")
+                    (out_dir / f"{stem}_play1_motion_candidate.mp4").write_bytes(b"clip1-local")
+                    (out_dir / "review.html").write_text("<html>review</html>", encoding="utf-8")
+                    (out_dir / f"{stem}_plays.json").write_text(
+                        json.dumps({
+                            "reel": f"{stem}_plays.mp4",
+                            "selected_units": [{"clip": f"{stem}_play1_motion_candidate.mp4"}],
+                        }),
+                        encoding="utf-8",
+                    )
+
+            def fake_preview(_src, out_jpg: Path) -> Path:
+                out_jpg.parent.mkdir(parents=True, exist_ok=True)
+                out_jpg.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+                return out_jpg
+
+            router = build_worker_router(settings, repo, local_command_runner=fake_worker_cli)
+            app = create_app(
+                settings=settings,
+                repo=repo,
+                router=router,
+                preview_extractor=fake_preview,
+                run_local_in_background=False,
+            )
+
+            with TestClient(app) as client:
+                # 1. Create upload job
+                created = client.post(
+                    "/api/jobs",
+                    json={"title": "Local Match", "source_type": "upload", "video_name": "game.mp4", "detail_backend": "none"},
+                )
+                self.assertEqual(created.status_code, 200)
+                job_id = created.json()["job"]["id"]
+                self.assertEqual(created.json()["upload"]["method"], "PUT")
+
+                # 2. Upload bytes directly via PUT
+                up = client.put(f"/api/jobs/{job_id}/upload", content=b"fake-mp4-video-bytes")
+                self.assertEqual(up.status_code, 200)
+                self.assertEqual(up.json()["job"]["status"], "UPLOADED")
+
+                # 3. Generate and fetch preview frame
+                prev = client.post(f"/api/jobs/{job_id}/uploaded")
+                self.assertEqual(prev.status_code, 200)
+                self.assertEqual(prev.json()["job"]["status"], "PREVIEW_READY")
+                img = client.get(f"/api/jobs/{job_id}/preview.jpg")
+                self.assertEqual(img.status_code, 200)
+                self.assertTrue(img.content.startswith(b"\xff\xd8"))
+
+                # 4. Bad bowtie court is rejected before launching worker
+                bad_court = {
+                    "normalized": True,
+                    "polygon": [[0.2, 0.4], [0.8, 0.9], [0.8, 0.4], [0.2, 0.9]],
+                }
+                rejected = client.post(f"/api/jobs/{job_id}/start", json={"court": bad_court})
+                self.assertEqual(rejected.status_code, 422)
+
+                # 5. Valid court runs worker, publishes locally, cleans temp upload
+                started = client.post(f"/api/jobs/{job_id}/start", json={"court": VALID_COURT})
+                self.assertEqual(started.status_code, 200)
+                job_data = started.json()["job"]
+                self.assertEqual(job_data["status"], "DONE")
+                self.assertIsNotNone(job_data["result"]["reel_url"])
+                self.assertIsNotNone(job_data["result"]["poses_url"])
+
+                # 6. Download published reel via backend route
+                reel_resp = client.get(f"/api/jobs/{job_id}/files/plays/game_plays.mp4")
+                self.assertEqual(reel_resp.status_code, 200)
+                self.assertEqual(reel_resp.content, b"reel-local")
+
+    def test_windows_pull_acl_visibility_and_auto_fallback_to_tencent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings.from_env({
+                "AUTH_MODE": "google",
+                "STORAGE_MODE": "oci",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "auto",
+                "WORKER_FALLBACK_ORDER": "windows,gcp,tencent",
+                "OWNER_EMAIL": "owner@example.com",
+                "ALLOWED_EMAILS": "owner@example.com,friend@example.com",
+                "SESSION_SECRET": "test-secret",
+                "WORKER_TOKEN": "win-secret-tok",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "MAX_CONCURRENT_JOBS": "2",
+                "MAX_DAILY_JOBS": "2",
+            })
+            repo = InMemoryJobRepository()
+            cloud_storage = _FakeCloudParStorage(root / "previews")
+            local_pub = LocalFolderPublisher(data_dir=root / "data", public_base_url="http://127.0.0.1:8000")
+
+            from app.runner import PostgresWindowsDispatcher
+
+            win_disp = PostgresWindowsDispatcher(repo, heartbeat_ttl_s=90.0)
+            gcp_disp = GcpBatchDispatcher(
+                GcpBatchConfig(project_id="p", image_uri="img", service_account_email="sa@p.iam"),
+                submit_fn=lambda *_args: (_ for _ in ()).throw(TargetUnavailableError("RESOURCE_POOL_EXHAUSTED")),
+            )
+            tc_disp = TencentSpotDispatcher(
+                TencentSpotConfig(image_id="img", container_image="worker:v1", vpc_id="v", subnet_id="s"),
+                submit_fn=lambda region, _payload: f"{region}:ins-spot-7",
+            )
+            router = WorkerRouter({"windows": win_disp, "gcp": gcp_disp, "tencent": tc_disp})
+
+            app = create_app(
+                settings=settings,
+                repo=repo,
+                storage=cloud_storage,
+                publisher=local_pub,
+                router=router,
+                run_local_in_background=False,
+            )
+
+            owner_cookie = create_session_token(email="owner@example.com", name="Owner", secret="test-secret", ttl_s=3600)
+            friend_cookie = create_session_token(email="friend@example.com", name="Friend", secret="test-secret", ttl_s=3600)
+            win_headers = {"Authorization": "Bearer win-secret-tok"}
+
+            with TestClient(app) as client:
+                # Unauthenticated user is blocked
+                self.assertEqual(client.get("/api/jobs").status_code, 401)
+                # Invalid worker token is blocked
+                self.assertEqual(client.post("/api/worker/claim", json={"worker_id": "w"}).status_code, 401)
+
+                # 1) Windows offline -> GCP exhausted -> auto falls back to Tencent Spot!
+                client.cookies.set("hl_session", owner_cookie)
+                j1 = client.post(
+                    "/api/jobs",
+                    json={"title": "Owner YT", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180"},
+                ).json()["job"]["id"]
+                s1 = client.post(f"/api/jobs/{j1}/start", json={"court": VALID_COURT})
+                self.assertEqual(s1.status_code, 200)
+                self.assertEqual(s1.json()["job"]["assigned_target"], "tencent")
+                self.assertEqual([a[0] for a in s1.json()["job"]["dispatch_attempts"]], ["windows", "gcp", "tencent"])
+
+                # 2) Windows PC comes online -> friend submits job -> routed to Windows PC ($0)
+                hb = client.post(
+                    "/api/worker/heartbeat",
+                    headers=win_headers,
+                    json={"worker_id": "home-win", "gpu_name": "RTX 4060 Ti"},
+                )
+                self.assertEqual(hb.status_code, 200)
+
+                client.cookies.set("hl_session", friend_cookie)
+                # Friend cannot view owner's job
+                self.assertEqual(client.get(f"/api/jobs/{j1}").status_code, 403)
+
+                j2 = client.post(
+                    "/api/jobs",
+                    json={"title": "Friend YT", "source_type": "youtube", "youtube_url": "https://youtu.be/lp2hhnV7QXY"},
+                ).json()["job"]["id"]
+                s2 = client.post(f"/api/jobs/{j2}/start", json={"court": VALID_COURT})
+                self.assertEqual(s2.status_code, 200)
+                self.assertEqual(s2.json()["job"]["assigned_target"], "windows")
+                self.assertEqual(s2.json()["job"]["status"], "QUEUED")
+
+                # 3) Windows PC claims job atomically; second claim returns 204
+                claim1 = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-win"})
+                self.assertEqual(claim1.status_code, 200)
+                self.assertEqual(claim1.json()["job_id"], j2)
+                self.assertEqual(claim1.json()["env"]["YOUTUBE_URL"], "https://youtu.be/lp2hhnV7QXY")
+                self.assertIsNone(repo.get_job(j2).worker_env)
+
+                claim2 = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-win"})
+                self.assertEqual(claim2.status_code, 204)
+
+                # 4) Windows PC uploads result.tar and reports complete -> published & temp cleaned
+                tar_file = _make_sample_result_tar(root / "win_result.tar", stem="lp2hhnV7QXY")
+                cloud_storage.result_tars[repo.get_job(j2).storage_result_key] = tar_file
+                done = client.post(
+                    "/api/worker/complete",
+                    headers=win_headers,
+                    json={"job_id": j2, "worker_id": "home-win", "status": "succeeded"},
+                )
+                self.assertEqual(done.status_code, 200)
+                self.assertEqual(done.json()["status"], "DONE")
+                self.assertEqual(len(cloud_storage.cleaned), 1)
+
+                # 5) Owner sees BOTH jobs; friend sees ONLY their own job
+                self.assertEqual(len(client.get("/api/jobs").json()["jobs"]), 1)
+                client.cookies.set("hl_session", owner_cookie)
+                self.assertEqual(len(client.get("/api/jobs").json()["jobs"]), 2)
+
+                # 6) Daily job limit (MAX_DAILY_JOBS=2) blocks a 3rd start
+                j3 = client.post(
+                    "/api/jobs",
+                    json={"title": "Third", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180"},
+                ).json()["job"]["id"]
+                s3 = client.post(f"/api/jobs/{j3}/start", json={"court": VALID_COURT})
+                self.assertEqual(s3.status_code, 429)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,20 @@
+# Allowlist build context for worker/Dockerfile so secrets, media, outputs, and
+# web/backend files never enter the Spot GPU container image.
+*
+
+!pyproject.toml
+!uv.lock
+!.python-version
+!src/
+!src/**
+!worker/
+!worker/**
+!models/
+!models/yolo11s-pose.pt
+!models/sam3.pt
+
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+worker/README.md
+worker/scripts/

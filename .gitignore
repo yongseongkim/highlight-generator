@@ -17,3 +17,13 @@ models/*.pt
 models/.cache/
 outputs/
 data/
+
+# backend & sops plaintext secrets (encrypted *.enc.* files remain trackable)
+backend/.venv/
+backend/.env
+backend/data/
+.env
+*.age
+age.key
+*service-account*.json
+*gdrive-token*.json

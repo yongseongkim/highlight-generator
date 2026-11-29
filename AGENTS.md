@@ -6,6 +6,8 @@ over generated logs and media. Record benchmark inputs, settings, timings, Mac
 metrics and validation in the matching `benchmark/*.md`. Keep run logs in `outputs/`.
 `SPEC.md` documents implemented discovery. `docs/specs/` describes proposed sport
 engines; `docs/research/` records model research, not integration or Mac results.
+`README.md` (`## 웹·Spot GPU 실행 구조 (구현 예정)`) documents the planned OCI web
+server and GCP Spot GPU architecture.
 
 ## Commands
 
@@ -69,6 +71,83 @@ measures cached extraction (`--motion-seeds` for contexts). `monitor_mac.py` and
 - Label fresh inference, cached analysis, and export costs separately. Parent RSS
   excludes FFmpeg and does not measure total GPU memory; Mac counters include other apps; thermal
   pressure is not temperature. Speed comparisons do not establish accuracy.
+
+## Planned web & Spot GPU overview
+
+Status: `worker/` is implemented (`worker/run_job.py`, `worker/youtube.py`,
+`worker/par_io.py`, `worker/packaging.py`, `worker/dispatch.py`,
+`worker/poll_agent.py`, `worker/Dockerfile`, `tests/test_worker.py`); `backend/`
+and `frontend/` are planned (not yet implemented). Support flexible worker target
+selection across home Windows PC (`windows` via outbound HTTPS pull agent),
+GCP Batch Spot (`gcp`, L4), Tencent Cloud Spot (`tencent`, T4), and local machine
+(`local`, Mac MPS / local CUDA), with `auto` fallback routing. Keep
+`src/highlight/` independent of web framework and cloud SDK dependencies. See the
+Korean diagram and flow in `README.md` (`## 웹·Spot GPU 실행 구조 (구현 예정)`).
+
+Layout (all Python projects managed with `uv`):
+
+- `src/highlight/`: unchanged core analysis engine and local CLIs.
+- `worker/` (implemented): CUDA 12.8 container (`Dockerfile` pre-baking
+  `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`, `uv` `.venv`, `yt-dlp`,
+  `ffmpeg`, `yolo11s-pose.pt`, `sam3.pt`), single-job runner
+  (`python -m worker.run_job`) supporting PAR URLs, YouTube URLs (non-AV1 default
+  for T4/L4/RTX NVDEC parity), or local files, packing one uncompressed
+  `result.tar` with `worker_manifest.json`; target dispatchers + fallback router
+  (`worker/dispatch.py` for `windows`/`gcp`/`tencent`/`local`); and outbound
+  HTTPS pull agent (`python -m worker.poll_agent`) for a home Windows PC behind
+  NAT.
+- `backend/` (implemented): standalone `uv` FastAPI + PostgreSQL (`psycopg` v3,
+  `FOR UPDATE SKIP LOCKED`) service (no PyTorch/CUDA deps), pluggable
+  `local`/`oci` storage, `WorkerRouter` target selection
+  (`windows`/`gcp`/`tencent`/`local`/`auto`), `local`/`gdrive` publisher,
+  `backend/docker-compose.yml` for local PostgreSQL, and `sops`-managed secrets.
+- `frontend/` (planned): Vite + React + TypeScript static build (`dist/`) served
+  directly by `backend/` or reverse proxy — no separate SSR/Node frontend pod.
+
+```text
+Browser (Google login + direct upload + 4-pt court Canvas)
+  --> frontend/ static dist (Same-Origin, no separate frontend pod)
+  --> backend/ (uv + FastAPI + PostgreSQL + sops; OCI single pod OR local machine)
+        |-- [local mode]   --> local disk + local MPS/CUDA CLI
+        |-- [windows mode] <-> home Windows PC outbound poll agent (HTTPS 443)
+        |-- [cloud mode]   <-> OCI Object Storage (temp buffer, 1 h single-object PARs)
+                           --> GCP Batch (L4 Spot) / Tencent CVM (T4 Spot)
+                                 <-> OCI Object Storage via PARs (pull video, push result.tar)
+        --> backend/ Drive uploader (owner OAuth drive.file)
+              --> private per-match Drive folder (owner + requester email reader only)
+```
+
+Implementation invariants for the web and Spot worker layers:
+
+- **Local-first & cloud parity**: Running the web app on a local machine on demand
+  must work without OCI/GCP credentials by selecting local storage/runner adapters,
+  while sharing the same court-preview UI and job state machine.
+- **Auth & private Drive ACLs**: Web login uses Google OAuth (`openid email profile`)
+  with `email_verified` and an explicit allowlist on `backend/`. Result upload uses
+  the owner's Google One OAuth 2.0 token (`drive.file` scope, `Production` consent
+  status to avoid 7-day refresh-token expiry) via Drive API v3 directly (not `rclone`
+  and never a GCP Service Account, which has 0-byte personal quota). Upload into a
+  private per-match folder (owner always retains full access) and call
+  `permissions.create(type="user", role="reader", sendNotificationEmail=False)` once
+  on the folder for the logged-in requester email when requester != owner.
+- **Secrets via `sops`**: Encrypt `backend/` credentials (GCP SA JSON, Google OAuth
+  secrets, owner Drive refresh token, session key) with `sops` (e.g., `age`). Never
+  commit plaintext secrets or decryption keys, and never place OCI, Drive, or `sops`
+  credentials in `worker/`.
+- **No VPC peering, VPN, or NAT Gateway**: `backend/` calls GCP Batch over outbound
+  HTTPS 443 with a least-privilege Service Account (`roles/batch.jobsEditor`, worker
+  SA `roles/iam.serviceAccountUser`) and passes only short-lived single-object PAR
+  URLs (`input` read, `result.tar` write) to `worker/`.
+- **Spot worker hygiene**: Target `asia-northeast3` across zones on `g2-standard-4`
+  (NVIDIA L4 24 GB Spot, AV1 NVDEC capable), inbound deny-all, outbound HTTPS 443
+  only, scale-to-zero on exit, pre-baked image with `.venv`, `yolo11s-pose.pt`, and
+  `sam3.pt`. Package multi-file outputs into a single `result.tar` for single-object
+  write PAR upload.
+- **Web UX & cost guards**: Direct-upload videos from browser to OCI Object Storage
+  via PAR in cloud mode; treat YouTube download as optional fallback. Validate
+  `court.json` (`normalized: true`, convex 4-pt polygon >= 0.5% area per `court.py`)
+  before launching GPU work, enforce concurrency and daily job limits, keep
+  `*_poses.npz` in Drive outputs, and delete OCI temp objects after Drive upload.
 
 ## Changes
 
