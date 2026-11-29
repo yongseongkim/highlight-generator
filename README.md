@@ -11,6 +11,7 @@
 
 독립 탐색의 모듈, 모델 호출 한도, 입출력 형식과 검증 기준은 [SPEC.md](SPEC.md)를 참고하세요.
 종목별 설계와 도입 후보 모델의 역할·Mac 검증 상태는 [종목 SPEC](docs/specs/README.md)과 [비전 모델 조사](docs/research/vision-models-2026-11-19.md)에 있습니다.
+OCI 웹 서버와 Spot GPU 워커로 개인·지인용 웹 실행 환경을 구성할 설계는 [웹·Spot GPU 실행 구조](#웹spot-gpu-실행-구조-구현-예정)에 정리했습니다.
 개발 지침은 영문 [AGENTS.md](AGENTS.md)에 있습니다.
 
 ## 종목별 설계
@@ -80,6 +81,87 @@ SAM이 분석하지 않은 시점도 선수 움직임이 크면 후보가 될 �
 | 동작 분석: `highlight-patterns` | 준비 → 동작 → 회복의 순서를 검사합니다. 작은 스트로크·네트 플레이도 포함합니다. | 개별 동작을 검토하거나 경기 구간의 순위를 정하는 보조 자료입니다. |
 | 독립 발견: `highlight-discover` | CV·선택적 포즈의 움직임과 독립 SAM 시간 변화를 합칩니다. | 포즈가 없어도 검토 후보를 만들며, 미연결 객체의 코트 관계는 미확인입니다. |
 | 통합 관측: `highlight-fusion` | 전체 프레임의 OpenCV와 서로 다른 간격의 포즈·객체·SAM 관측을 프레임 번호와 시간으로 정렬합니다. | 전체 길이 오버레이와 후보별 LLM 근거 묶음입니다. 확정된 경기 결과를 생성하지 않습니다. |
+
+## 웹·Spot GPU 실행 구조 (구현 예정)
+
+아래 구성은 본인과 지인이 웹페이지에서 영상을 올리고 하이라이트를 추출하기 위한 설계입니다.
+실행 대상은 홈 **Windows PC**(아웃바운드 폴링 워커), **GCP Batch Spot**(L4), **Tencent Cloud Spot**(T4), 또는 로컬 머신(Mac MPS·로컬 CUDA) 사이에서 유연하게 선택하거나 우선순위로 자동 폴백(`WorkerRouter`)할 수 있게 분리합니다.
+현재 **`worker/`([worker/README.md](worker/README.md))와 `backend/`([backend/README.md](backend/README.md))는 구현**했고, `frontend/`는 구현 예정입니다.
+
+```mermaid
+flowchart TB
+    U["사용자: 브라우저에서 Google 로그인 · 영상 입력 · 코트 4점 지정"]
+
+    subgraph APP["웹 서비스 (OCI 단일 Pod 또는 필요 시 로컬 머신 실행)"]
+        FE["frontend: Vite + React 정적 빌드 (dist · 별도 Pod 없이 서빙)"]
+        BE["backend: uv + FastAPI + PostgreSQL + sops (허용 이메일 · 미리보기 · 작업 관리)"]
+        GD["Drive 업로더: 본인 Google One OAuth (drive.file · 비공개 폴더 + 요청자 reader)"]
+    end
+
+    subgraph LOCAL["로컬 실행 모드 (필요 시 Mac MPS / 로컬 CUDA)"]
+        LOC["로컬 디스크 임시 폴더 + highlight-detect / highlight-plays 직접 실행"]
+    end
+
+    subgraph CLOUD["클라우드 실행 모드 (OCI 버퍼 + GCP 서울 L4 Spot)"]
+        OS["OCI Object Storage: 원본·result.tar 임시 버퍼 (1시간 만료 단일 PAR)"]
+        B["GCP Batch API: 작업 큐 · Spot 재시도 · 완료 즉시 삭제"]
+        I["worker 사전 베이킹 이미지: CUDA 12.8 · uv · YOLO11 · sam3.pt"]
+        L4["Spot GPU 워커: g2-standard-4 (L4 24GB · Inbound 전체 차단)"]
+    end
+
+    subgraph DRV["본인 Google Drive (비공개 루트 · Google One 용량 활용)"]
+        OUT["경기별 비공개 폴더: 본인 소유자 + 요청자 이메일만 reader"]
+    end
+
+    U -->|"1. Google 로그인 · 업로드 요청 · 코트 4점 지정"| FE
+    FE -->|"Same-Origin API"| BE
+    BE -.->|"로컬 모드: 직접 실행 후 결과 저장"| LOC
+    BE -->|"2. 클라우드 모드: 1시간 만료 읽기·쓰기 PAR 발급"| OS
+    U -->|"3. 쓰기 PAR로 영상 직접 업로드"| OS
+    BE -->|"4. Outbound HTTPS 443 (최소 권한 SA)"| B
+    B -->|"5. Spot VM 기동 및 완료 즉시 삭제"| L4
+    I -.->|"부팅 시 로드"| L4
+    OS -->|"6. 원본 영상 HTTPS Pull"| L4
+    L4 -->|"7. 결과 묶음 result.tar HTTPS Push"| OS
+    OS -->|"8. result.tar 해제 후 임시 파일 삭제"| GD
+    GD -->|"9. 비공개 경기 폴더 업로드 + 요청자 reader 권한 부여"| OUT
+    OUT -->|"10. 웹 작업 목록에 시청·다운로드 링크 표시"| U
+```
+
+### 예정 디렉터리 구조
+
+| 경로 | 스택과 역할 |
+| --- | --- |
+| `src/highlight/` | 기존 핵심 분석 엔진을 유지합니다. 웹 프레임워크와 클라우드 SDK 의존성을 넣지 않습니다. |
+| `worker/` | Python(`uv`) + CUDA 12.8 Docker 패키징 계층입니다. `src/highlight/`와 `models/`(`yolo11s-pose.pt`, `sam3.pt`)를 이미지에 미리 담고, PAR로 원본을 받아 CLI를 실행한 뒤 결과를 `result.tar` 하나로 올립니다. |
+| `backend/` | Python(`uv`) + FastAPI + PostgreSQL + `sops` API 서버입니다. PyTorch·CUDA 없이 가볍게 실행하며, 스토리지(`local`/`oci`)·실행기(`windows`/`gcp`/`tencent`/`local`/`auto`)·결과 발행(`local`/`gdrive`) 어댑터를 환경 설정으로 전환합니다. 로컬 실행 시에는 `backend/docker-compose.yml`로 PostgreSQL을 띄워 연결합니다. |
+| `frontend/` | Vite + React + TypeScript 정적 웹 앱입니다. Next.js 같은 별도 상시 Node Pod를 두지 않고 `dist/` 정적 파일만 `backend/` 또는 리버스 프록시로 서빙합니다. |
+
+### 구성 요소와 설계 제약
+
+| 구성 요소 | 역할과 제약 |
+| --- | --- |
+| 로컬·클라우드 겸용 실행 | 평소에는 로컬 머신에서 `backend/`와 로컬 GPU(`mps`/`cuda:0`)로 바로 띄워 쓰고, 외부 접속이나 원격 GPU가 필요할 때만 클라우드 어댑터를 켭니다. 두 모드 모두 동일한 코트 4점 Canvas UI와 작업 관리 API를 공유합니다. |
+| Google 로그인과 권한 분리 | 웹 로그인은 `openid email profile` 스코프만 사용해 앱 심사나 경고 화면 없이 `email_verified`와 허용 이메일 목록을 검사합니다. 본인(`owner`)은 전체 작업 목록을 보고, 지인은 본인이 요청한 작업만 조회합니다. |
+| 비공개 Google Drive 저장 | 개인 계정은 Service Account 저장 용량이 0바이트이므로, `backend/`가 본인 Google One 계정의 **OAuth 2.0(`drive.file` 스코프, 프로덕션 게시 상태의 장기 Refresh Token)**으로 Drive API v3를 직접 호출합니다. 비공개 경기 폴더에 업로드하면 소유자는 항상 본인이 되며, 요청자가 본인이 아닐 때만 해당 폴더에 `permissions.create`(`type=user`, `role=reader`, `sendNotificationEmail=false`)를 1회 호출해 본인 외에는 요청자만 접근하게 제한합니다. |
+| 시크릿 관리 (`sops`) | GCP Service Account JSON, Google OAuth 시크릿, 본인 Drive Refresh Token, 세션 서명 키는 `backend/` 쪽에서만 **`sops`(age 키 등)**로 암호화해 관리합니다. 평문 시크릿과 복호화 개인키는 커밋하지 않으며, `worker/`에는 어떤 클라우드 키나 `sops` 키도 넣지 않습니다. |
+| 클라우드 연결·임시 버퍼 | **VPC Peering·VPN·NAT Gateway를 사용하지 않습니다.** 클라우드 모드에서 OCI는 최소 권한 GCP Service Account(`Batch Job Editor`, 워커 SA 대상 `Service Account User`)로 Outbound HTTPS 443 API만 호출하고, Spot 워커에는 **단일 파일·만료 1시간짜리 OCI Object Storage PAR URL**만 넘깁니다. |
+| GCP Batch + L4 Spot 워커 | 서울 리전(`asia-northeast3`) 전체 존에서 `g2-standard-4`(NVIDIA L4 24GB, Spot)를 기동해 기존 `highlight-detect`와 `highlight-plays --motion-seeds --reel`을 실행합니다. Inbound 트래픽은 모두 차단하고 Outbound HTTPS 443만 허용하며, 결과물 전체를 `result.tar`로 올려 완료 직후 VM을 삭제합니다. |
+
+### 작업 처리 순서 (클라우드 모드 기준)
+
+1. 사용자가 웹페이지에서 Google 로그인을 하면 `backend/`가 허용된 이메일인지 확인합니다.
+2. 파일 업로드는 브라우저가 OCI Object Storage 쓰기 PAR URL로 직접 전송합니다.
+   YouTube 링크는 `backend/`가 내려받아 임시 버퍼에 저장하되, 데이터센터 IP 차단 가능성을 고려해 파일 직접 업로드를 기본 경로로 둡니다.
+3. `backend/`가 `ffmpeg`로 초반 미리보기 프레임 1장을 내려 주면 사용자가 브라우저 Canvas에서 코트 4꼭짓점(선택: 네트 바닥 선)을 클릭합니다.
+   GPU를 띄우기 전에 [court.py](src/highlight/court.py)와 동일한 조건(볼록 사각형·최소 면적 0.5% 이상)으로 `court.json`(`normalized: true`)을 사전 검증합니다.
+4. `backend/`가 동시 실행 수와 일일 요청 한도를 확인한 뒤 읽기·쓰기 PAR URL과 `court.json`을 담아 GCP Batch(`asia-northeast3`, L4 Spot) 작업을 제출합니다.
+   로컬 실행 모드에서는 이 단계에서 OCI/GCP를 거치지 않고 로컬 디스크와 로컬 GPU로 `highlight-detect`·`highlight-plays`를 바로 실행합니다.
+5. Spot 워커가 원본을 내려받아 분석과 클립·합본 인코딩을 마친 뒤 결과물과 포즈 캐시(`*_poses.npz`)를 `result.tar` 하나로 묶어 업로드하고 즉시 종료됩니다.
+6. `backend/`가 완료를 확인하면 `result.tar`를 풀어 본인 Google Drive의 비공개 경기 폴더에 올리고, 요청자가 본인이 아닐 때 요청자 이메일에 `reader` 권한을 부여한 뒤 OCI 임시 파일을 삭제합니다.
+
+포즈 캐시(`*_poses.npz`, 약 3 MB)를 결과와 함께 보관하면, 나중에 클립 길이나 선택 기준을 바꿀 때 GPU를 다시 띄우지 않고 `highlight-plays`만 재실행할 수 있습니다.
+클라우드 모드를 운영하기 전에는 GCP `PREEMPTIBLE_NVIDIA_L4_GPUS` 쿼터 승인, GCP 예산 알림, OCI 버킷 1일 자동 삭제 수명주기 규칙, Google OAuth 동의 화면의 프로덕션 전환을 먼저 확인해야 합니다.
 
 ## 실행 환경
 

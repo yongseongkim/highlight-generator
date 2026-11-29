@@ -1,0 +1,230 @@
+"""Court pre-validation and uncompressed result.tar packaging for worker runs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import tarfile
+from typing import Any
+
+MANIFEST_SCHEMA_VERSION = 1
+MIN_NORMALIZED_COURT_AREA = 0.005
+MIN_NORMALIZED_NET_LENGTH = 0.05
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _polygon_area(points: list[tuple[float, float]]) -> float:
+    total = 0.0
+    for i in range(len(points)):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % len(points)]
+        total += x1 * y2 - x2 * y1
+    return 0.5 * abs(total)
+
+
+def _is_strictly_convex_quad(points: list[tuple[float, float]]) -> bool:
+    crosses: list[float] = []
+    for i in range(4):
+        x0, y0 = points[i]
+        x1, y1 = points[(i + 1) % 4]
+        x2, y2 = points[(i + 2) % 4]
+        cross = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)
+        crosses.append(cross)
+    return all(c > 0 for c in crosses) or all(c < 0 for c in crosses)
+
+
+def validate_court_config(config: Any) -> dict[str, Any]:
+    """Validate court.json before downloading video or booting GPU inference.
+
+    Matches `highlight.court.load_polygon` and `highlight.court.load_net` rules
+    without requiring OpenCV so both backend and worker can reject bad polygons fast.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("court.json must be a JSON object")
+    raw_polygon = config.get("polygon")
+    if not isinstance(raw_polygon, list) or len(raw_polygon) != 4:
+        raise ValueError("court.json 'polygon' must contain four [x, y] corners in perimeter order")
+    points: list[tuple[float, float]] = []
+    for corner in raw_polygon:
+        if not isinstance(corner, list) or len(corner) != 2 or not all(_is_finite_number(v) for v in corner):
+            raise ValueError("Each court polygon corner must be two finite numbers [x, y]")
+        points.append((float(corner[0]), float(corner[1])))
+
+    normalized = config.get("normalized", False)
+    if not isinstance(normalized, bool):
+        raise ValueError("court.json 'normalized' must be a boolean")
+
+    if normalized:
+        if any(not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0) for x, y in points):
+            raise ValueError("Normalized court corners must lie within [0, 1]")
+        if not _is_strictly_convex_quad(points) or _polygon_area(points) < MIN_NORMALIZED_COURT_AREA:
+            raise ValueError("Normalized court corners must form a convex quadrilateral with area >= 0.5%")
+    else:
+        if any(x < 0.0 or y < 0.0 for x, y in points):
+            raise ValueError("Pixel court corners must be nonnegative")
+        if not _is_strictly_convex_quad(points) or _polygon_area(points) <= 0.0:
+            raise ValueError("Pixel court corners must form a convex quadrilateral with positive area")
+
+    raw_net = config.get("net")
+    if raw_net is not None:
+        if not isinstance(raw_net, list) or len(raw_net) != 2:
+            raise ValueError("court.json 'net' must contain two [x, y] endpoints")
+        net_pts: list[tuple[float, float]] = []
+        for pt in raw_net:
+            if not isinstance(pt, list) or len(pt) != 2 or not all(_is_finite_number(v) for v in pt):
+                raise ValueError("Each net endpoint must be two finite numbers [x, y]")
+            net_pts.append((float(pt[0]), float(pt[1])))
+        (ax, ay), (bx, by) = net_pts
+        length = math.hypot(bx - ax, by - ay)
+        if normalized:
+            if any(not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0) for x, y in net_pts):
+                raise ValueError("Normalized net endpoints must lie within [0, 1]")
+            if length < MIN_NORMALIZED_NET_LENGTH:
+                raise ValueError("Normalized net segment length must be >= 0.05")
+        else:
+            if any(x < 0.0 or y < 0.0 for x, y in net_pts) or length <= 0.0:
+                raise ValueError("Pixel net endpoints must be nonnegative with positive length")
+
+    return config
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def collect_output_files(
+    *,
+    video_stem: str,
+    court_path: Path,
+    detect_dir: Path,
+    plays_dir: Path,
+) -> tuple[list[tuple[str, Path]], dict[str, Any]]:
+    """Collect expected detect/plays artifacts and verify required files exist."""
+    poses_path = detect_dir / f"{video_stem}_poses.npz"
+    highlights_path = detect_dir / f"{video_stem}_highlights.json"
+    plays_json_path = plays_dir / f"{video_stem}_plays.json"
+    review_html_path = plays_dir / "review.html"
+
+    required = [
+        ("court.json", court_path),
+        (f"detect/{poses_path.name}", poses_path),
+        (f"detect/{highlights_path.name}", highlights_path),
+        (f"plays/{plays_json_path.name}", plays_json_path),
+        ("plays/review.html", review_html_path),
+    ]
+    missing = [str(src) for _, src in required if not src.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing required worker output artifact(s): {', '.join(missing)}")
+
+    plays_report = json.loads(plays_json_path.read_text(encoding="utf-8"))
+    members: list[tuple[str, Path]] = list(required)
+    seen_arcnames = {arc for arc, _ in members}
+
+    reel_arc: str | None = None
+    reel_name = plays_report.get("reel")
+    if reel_name:
+        reel_path = plays_dir / Path(reel_name).name
+        if not reel_path.is_file():
+            raise FileNotFoundError(f"plays.json references missing reel: {reel_path}")
+        reel_arc = f"plays/{reel_path.name}"
+        if reel_arc not in seen_arcnames:
+            members.append((reel_arc, reel_path))
+            seen_arcnames.add(reel_arc)
+
+    clip_arcs: list[str] = []
+    for unit in plays_report.get("selected_units", []):
+        clip_name = unit.get("clip")
+        if not clip_name:
+            continue
+        clip_path = plays_dir / Path(clip_name).name
+        if not clip_path.is_file():
+            raise FileNotFoundError(f"plays.json references missing clip: {clip_path}")
+        clip_arc = f"plays/{clip_path.name}"
+        clip_arcs.append(clip_arc)
+        if clip_arc not in seen_arcnames:
+            members.append((clip_arc, clip_path))
+            seen_arcnames.add(clip_arc)
+
+    # Optional court diagnostic JSON/preview saved by highlight-detect
+    for extra_name in (f"{video_stem}_court.json", f"{video_stem}_court.jpg"):
+        extra_path = detect_dir / extra_name
+        if extra_path.is_file():
+            arc = f"detect/{extra_name}"
+            if arc not in seen_arcnames:
+                members.append((arc, extra_path))
+                seen_arcnames.add(arc)
+
+    summary = {
+        "reel": reel_arc,
+        "clips": clip_arcs,
+        "selected_unit_count": len(plays_report.get("selected_units", [])),
+        "review_html": "plays/review.html",
+        "plays_json": f"plays/{plays_json_path.name}",
+        "poses_npz": f"detect/{poses_path.name}",
+        "highlights_json": f"detect/{highlights_path.name}",
+        "court_json": "court.json",
+    }
+    return members, summary
+
+
+def build_result_tar(
+    *,
+    tar_path: Path,
+    job_id: str,
+    sport: str,
+    video_name: str,
+    device: str,
+    detail_backend: str,
+    timings_s: dict[str, float],
+    members: list[tuple[str, Path]],
+    summary: dict[str, Any],
+    manifest_path: Path,
+) -> dict[str, Any]:
+    """Write worker_manifest.json and pack all outputs into an uncompressed result.tar."""
+    file_entries = [
+        {
+            "path": arcname,
+            "size_bytes": src.stat().st_size,
+            "sha256": _sha256_file(src),
+        }
+        for arcname, src in members
+    ]
+    manifest: dict[str, Any] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "job_id": job_id,
+        "sport": sport,
+        "video_name": video_name,
+        "device": device,
+        "detail_backend": detail_backend,
+        **summary,
+        "timings_s": {k: round(float(v), 3) for k, v in timings_s.items()},
+        "files": file_entries,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = tar_path.with_suffix(tar_path.suffix + ".part")
+    try:
+        with tarfile.open(tmp_tar, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            archive.add(manifest_path, arcname="worker_manifest.json")
+            for arcname, src in members:
+                if arcname.startswith("/") or ".." in Path(arcname).parts:
+                    raise ValueError(f"Unsafe tar member path: {arcname}")
+                archive.add(src, arcname=arcname)
+        tmp_tar.replace(tar_path)
+    except Exception:
+        tmp_tar.unlink(missing_ok=True)
+        raise
+    return manifest

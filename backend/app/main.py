@@ -1,0 +1,592 @@
+"""FastAPI control plane for highlight-generator (OCI cloud + local machine)."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+from typing import Any
+import uuid
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app.auth import (
+    OAUTH_STATE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    AuthError,
+    build_google_login_url,
+    create_session_token,
+    exchange_google_code,
+    new_oauth_state,
+    verify_session_token,
+    verify_worker_bearer,
+)
+from app.config import REPO_ROOT, Settings
+from app.db.postgres import PostgresJobRepository
+from app.db.repository import JobRepository
+from app.models import JobRecord, JobStatus, UserSession, utcnow
+from app.preview import extract_preview_frame, validate_court_payload
+from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
+from app.runner import build_worker_router
+from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from worker.dispatch import TargetUnavailableError, WorkerJobSpec, WorkerRouter  # noqa: E402
+from worker.poll_agent import redact_text_urls  # noqa: E402
+from worker.run_job import sanitize_video_name  # noqa: E402
+from worker.youtube import validate_youtube_url  # noqa: E402
+
+
+class CreateJobRequest(BaseModel):
+    title: str = Field(default="Badminton Match", min_length=1, max_length=120)
+    source_type: str = Field(default="upload", pattern="^(upload|youtube)$")
+    video_name: str = Field(default="input.mp4", min_length=1, max_length=200)
+    youtube_url: str | None = None
+    sport: str = Field(default="badminton", pattern="^badminton$")
+    detail_backend: str = Field(default="sam3", pattern="^(sam3|none)$")
+    target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
+
+
+class StartJobRequest(BaseModel):
+    court: dict[str, Any]
+    target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
+    max_highlights: int = Field(default=5, ge=1, le=20)
+    highlight_budget: float = Field(default=120.0, gt=0, le=600)
+    motion_before: float = Field(default=12.0, gt=0, le=60)
+    motion_after: float = Field(default=8.0, gt=0, le=60)
+    seed_percentile: float = Field(default=95.0, ge=50.0, lt=100.0)
+
+
+class WorkerHeartbeatRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=120)
+    target: str = Field(default="windows", pattern="^windows$")
+    device: str = Field(default="cuda:0", max_length=40)
+    gpu_name: str = Field(default="", max_length=120)
+    platform: str = Field(default="", max_length=200)
+
+
+class WorkerClaimRequest(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=120)
+    target: str = Field(default="windows", pattern="^windows$")
+    device: str = Field(default="cuda:0", max_length=40)
+
+
+class WorkerCompleteRequest(BaseModel):
+    job_id: str = Field(min_length=1, max_length=80)
+    worker_id: str = Field(min_length=1, max_length=120)
+    status: str = Field(pattern="^(succeeded|failed)$")
+    manifest: dict[str, Any] | None = None
+    error: str | None = None
+
+
+def _build_storage(settings: Settings) -> StorageAdapter:
+    if settings.storage_mode == "oci":
+        return OciParStorage(settings)
+    if settings.storage_mode == "local":
+        return LocalDiskStorage(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
+    raise ValueError(f"Unsupported STORAGE_MODE: {settings.storage_mode!r}")
+
+
+def _build_publisher(settings: Settings) -> ResultPublisher:
+    if settings.publisher_mode == "gdrive":
+        return GoogleDrivePublisher(settings)
+    if settings.publisher_mode == "local":
+        return LocalFolderPublisher(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
+    raise ValueError(f"Unsupported PUBLISHER_MODE: {settings.publisher_mode!r}")
+
+
+def _check_job_access(job: JobRecord | None, user: UserSession) -> JobRecord:
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not user.is_owner and job.requester_email.lower() != user.email.lower():
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return job
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    repo: JobRepository | None = None,
+    storage: StorageAdapter | None = None,
+    publisher: ResultPublisher | None = None,
+    router: WorkerRouter | None = None,
+    preview_extractor=extract_preview_frame,
+    oauth_exchanger=exchange_google_code,
+    run_local_in_background: bool = True,
+) -> FastAPI:
+    cfg = settings or Settings.from_env()
+    job_repo = repo or PostgresJobRepository(cfg.database_url)
+    storage_adapter = storage or _build_storage(cfg)
+    result_publisher = publisher or _build_publisher(cfg)
+    worker_router = router or build_worker_router(cfg, job_repo)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        job_repo.init_schema()
+        try:
+            yield
+        finally:
+            job_repo.close()
+
+    app = FastAPI(title="highlight-generator API", version="0.1.0", lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.repo = job_repo
+    app.state.storage = storage_adapter
+    app.state.publisher = result_publisher
+    app.state.router = worker_router
+
+    def finalize_job_result(job_id: str) -> JobRecord:
+        """Unpack result.tar, publish (local or private Google Drive), and delete temp buffer."""
+        job = job_repo.get_job(job_id)
+        if job is None:
+            raise KeyError(f"Job not found: {job_id}")
+        if not job.storage_result_key:
+            return job_repo.update_job(job_id, status=JobStatus.FAILED, error_message="Missing storage_result_key")
+
+        job_repo.update_job(job_id, status=JobStatus.PUBLISHING, worker_env=None)
+        work_dir = Path(tempfile.mkdtemp(prefix=f"hl-publish-{job_id}-"))
+        try:
+            tar_path = storage_adapter.materialize_result_tar(job.storage_result_key, work_dir / "result.tar")
+            manifest, publish_result = result_publisher.publish(job, tar_path, work_dir)
+            updated = job_repo.update_job(
+                job_id,
+                status=JobStatus.DONE,
+                manifest_json=manifest,
+                publish_result=publish_result,
+                error_message=None,
+                worker_env=None,
+            )
+            storage_adapter.cleanup_job_temp(
+                input_key=job.storage_input_key,
+                result_key=job.storage_result_key,
+            )
+            return updated
+        except Exception as exc:
+            safe_err = redact_text_urls(f"{type(exc).__name__}: {exc}")
+            return job_repo.update_job(
+                job_id,
+                status=JobStatus.FAILED,
+                error_message=safe_err,
+                worker_env=None,
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    app.state.finalize_job_result = finalize_job_result
+
+    def _run_local_job_sync(job_id: str, spec: WorkerJobSpec) -> None:
+        job_repo.update_job(job_id, status=JobStatus.RUNNING, assigned_target="local", assigned_worker_id="local")
+        try:
+            worker_router.dispatch(spec, target="local")
+        except Exception as exc:
+            job_repo.update_job(
+                job_id,
+                status=JobStatus.FAILED,
+                error_message=redact_text_urls(f"{type(exc).__name__}: {exc}"),
+            )
+            return
+        finalize_job_result(job_id)
+
+    def current_user(request: Request) -> UserSession:
+        if cfg.auth_mode == "local":
+            email = cfg.local_auth_email
+            return UserSession(email=email, name="Local User", is_owner=(email == cfg.owner_email))
+        token = request.cookies.get(SESSION_COOKIE_NAME, "")
+        try:
+            return verify_session_token(
+                token,
+                secret=cfg.session_secret,
+                owner_email=cfg.owner_email,
+                allowed_emails=cfg.allowed_emails,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+
+    def require_worker_auth(authorization: str | None = Header(default=None)) -> None:
+        try:
+            verify_worker_bearer(authorization, expected_token=cfg.worker_token)
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+
+    # --- Health & Auth ---
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "auth_mode": cfg.auth_mode,
+            "storage_mode": storage_adapter.mode,
+            "publisher_mode": result_publisher.mode,
+            "default_target": cfg.worker_default_target,
+        }
+
+    @app.get("/api/me")
+    def get_me(user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "email": user.email,
+            "name": user.name,
+            "is_owner": user.is_owner,
+            "auth_mode": cfg.auth_mode,
+            "storage_mode": storage_adapter.mode,
+            "publisher_mode": result_publisher.mode,
+            "default_target": cfg.worker_default_target,
+            "available_targets": sorted(worker_router.dispatchers.keys()),
+        }
+
+    @app.get("/auth/login")
+    def auth_login() -> Response:
+        if cfg.auth_mode == "local":
+            return RedirectResponse(url="/", status_code=302)
+        state = new_oauth_state()
+        url = build_google_login_url(cfg, state=state)
+        resp = RedirectResponse(url=url, status_code=302)
+        resp.set_cookie(
+            OAUTH_STATE_COOKIE_NAME,
+            state,
+            max_age=600,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite="lax",
+        )
+        return resp
+
+    @app.get("/auth/callback")
+    def auth_callback(request: Request, code: str = "", state: str = "") -> Response:
+        if cfg.auth_mode == "local":
+            return RedirectResponse(url="/", status_code=302)
+        expected_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "")
+        if not state or not expected_state or state != expected_state:
+            raise HTTPException(status_code=400, detail="Invalid OAuth state")
+        if not code:
+            raise HTTPException(status_code=400, detail="Missing OAuth authorization code")
+        try:
+            session = oauth_exchanger(cfg, code=code)
+        except AuthError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+
+        token = create_session_token(
+            email=session.email,
+            name=session.name,
+            secret=cfg.session_secret,
+            ttl_s=cfg.session_ttl_s,
+        )
+        resp = RedirectResponse(url="/", status_code=302)
+        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            max_age=cfg.session_ttl_s,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite="lax",
+        )
+        return resp
+
+    @app.post("/auth/logout")
+    def auth_logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(SESSION_COOKIE_NAME)
+        return resp
+
+    # --- Workers Status & Windows PC Outbound Pull Endpoints ---
+
+    @app.get("/api/workers")
+    def list_workers(_user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        now = utcnow()
+        cutoff = now - timedelta(seconds=cfg.windows_heartbeat_ttl_s)
+        heartbeats = job_repo.list_heartbeats()
+        return {
+            "configured_targets": sorted(worker_router.dispatchers.keys()),
+            "default_target": cfg.worker_default_target,
+            "fallback_order": list(cfg.worker_fallback_order),
+            "windows_online": any(h.target == "windows" and h.last_seen_at >= cutoff for h in heartbeats),
+            "workers": [h.to_public_dict(online=(h.last_seen_at >= cutoff)) for h in heartbeats],
+        }
+
+    @app.post("/api/worker/heartbeat")
+    def worker_heartbeat(body: WorkerHeartbeatRequest, _auth: None = Depends(require_worker_auth)) -> dict[str, Any]:
+        rec = job_repo.upsert_heartbeat(
+            body.worker_id,
+            target=body.target,
+            device=body.device,
+            gpu_name=body.gpu_name,
+            platform=body.platform,
+        )
+        return {"ok": True, "worker": rec.to_public_dict(online=True)}
+
+    @app.post("/api/worker/claim")
+    def worker_claim(body: WorkerClaimRequest, _auth: None = Depends(require_worker_auth)) -> Response:
+        job_repo.upsert_heartbeat(body.worker_id, target=body.target, device=body.device)
+        claimed = job_repo.claim_next_queued_job(body.target, body.worker_id)
+        if claimed is None:
+            return Response(status_code=204)
+        job_id, env = claimed
+        return JSONResponse({"job_id": job_id, "env": env})
+
+    @app.post("/api/worker/complete")
+    def worker_complete(
+        body: WorkerCompleteRequest,
+        background_tasks: BackgroundTasks,
+        _auth: None = Depends(require_worker_auth),
+    ) -> dict[str, Any]:
+        job = job_repo.get_job(body.job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if body.status == "failed":
+            safe_error = redact_text_urls(body.error or "Worker reported failure")
+            updated = job_repo.update_job(
+                body.job_id,
+                status=JobStatus.FAILED,
+                error_message=safe_error,
+                worker_env=None,
+            )
+            storage_adapter.cleanup_job_temp(
+                input_key=job.storage_input_key,
+                result_key=job.storage_result_key,
+            )
+            return {"ok": True, "status": str(updated.status)}
+
+        if run_local_in_background:
+            job_repo.update_job(body.job_id, status=JobStatus.PUBLISHING, manifest_json=body.manifest)
+            background_tasks.add_task(finalize_job_result, body.job_id)
+            return {"ok": True, "status": str(JobStatus.PUBLISHING)}
+        updated = finalize_job_result(body.job_id)
+        return {"ok": True, "status": str(updated.status)}
+
+    # --- User Job Lifecycle Routes ---
+
+    @app.post("/api/jobs")
+    def create_job(body: CreateJobRequest, user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        job_id = uuid.uuid4().hex[:12]
+        requested_target = body.target or cfg.worker_default_target
+
+        youtube_url: str | None = None
+        storage_input_key: str | None = None
+        upload_payload: dict[str, str] | None = None
+        initial_status = JobStatus.CREATED
+
+        if body.source_type == "youtube":
+            if not body.youtube_url:
+                raise HTTPException(status_code=422, detail="youtube_url is required when source_type='youtube'")
+            try:
+                youtube_url, vid = validate_youtube_url(body.youtube_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            video_name = sanitize_video_name(f"{vid}.mp4" if vid else body.video_name)
+            initial_status = JobStatus.PREVIEW_READY
+        else:
+            video_name = sanitize_video_name(body.video_name)
+            upload_target = storage_adapter.prepare_upload(job_id, video_name)
+            storage_input_key = upload_target.storage_key
+            upload_payload = {
+                "url": upload_target.upload_url,
+                "method": upload_target.method,
+            }
+
+        job = JobRecord(
+            id=job_id,
+            requester_email=user.email,
+            title=body.title.strip(),
+            source_type=body.source_type,
+            source_youtube_url=youtube_url,
+            video_name=video_name,
+            sport=body.sport,
+            detail_backend=body.detail_backend,
+            requested_target=requested_target,
+            status=initial_status,
+            storage_input_key=storage_input_key,
+        )
+        created = job_repo.create_job(job)
+        return {"job": created.to_public_dict(), "upload": upload_payload}
+
+    @app.put("/api/jobs/{job_id}/upload")
+    async def upload_local_video(
+        job_id: str,
+        request: Request,
+        user: UserSession = Depends(current_user),
+    ) -> dict[str, Any]:
+        if not isinstance(storage_adapter, LocalDiskStorage):
+            raise HTTPException(status_code=400, detail="Direct local upload is only enabled in STORAGE_MODE=local")
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if not job.storage_input_key:
+            raise HTTPException(status_code=400, detail="Job does not expect file upload")
+        try:
+            written = await storage_adapter.save_upload_stream(
+                job.storage_input_key,
+                request.stream(),
+                max_bytes=cfg.max_upload_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        updated = job_repo.update_job(job_id, status=JobStatus.UPLOADED)
+        return {"ok": True, "bytes_written": written, "job": updated.to_public_dict()}
+
+    @app.post("/api/jobs/{job_id}/uploaded")
+    def mark_uploaded_and_preview(job_id: str, user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if not job.storage_input_key:
+            raise HTTPException(status_code=400, detail="Job has no uploaded video object")
+        source = storage_adapter.get_preview_source(job.storage_input_key)
+        preview_out = storage_adapter.preview_file_path(job_id)
+        try:
+            preview_extractor(source, preview_out)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Preview extraction failed: {exc}") from None
+        updated = job_repo.update_job(job_id, status=JobStatus.PREVIEW_READY, preview_path=str(preview_out))
+        return {
+            "job": updated.to_public_dict(),
+            "preview_url": f"/api/jobs/{job_id}/preview.jpg",
+        }
+
+    @app.get("/api/jobs/{job_id}/preview.jpg")
+    def get_preview(job_id: str, user: UserSession = Depends(current_user)) -> FileResponse:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if not job.preview_path or not Path(job.preview_path).is_file():
+            raise HTTPException(status_code=404, detail="Preview image not available")
+        return FileResponse(job.preview_path, media_type="image/jpeg")
+
+    @app.post("/api/jobs/{job_id}/start")
+    def start_job(
+        job_id: str,
+        body: StartJobRequest,
+        user: UserSession = Depends(current_user),
+    ) -> dict[str, Any]:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if job.status in {JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PUBLISHING, JobStatus.DONE}:
+            raise HTTPException(status_code=409, detail=f"Job is already in status {job.status}")
+
+        # 1. Validate court.json BEFORE checking GPU capacity or creating PAR URLs.
+        try:
+            validated_court = validate_court_payload(body.court)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        # 2. Enforce concurrency and daily rate limits to prevent runaway cloud costs.
+        if job_repo.count_active_jobs() >= cfg.max_concurrent_jobs:
+            raise HTTPException(status_code=429, detail="Max concurrent jobs limit reached; try again later")
+        since_24h = utcnow() - timedelta(hours=24)
+        if job_repo.count_started_jobs_since(since_24h) >= cfg.max_daily_jobs:
+            raise HTTPException(status_code=429, detail="Daily job limit reached")
+
+        chosen_target = body.target or job.requested_target or cfg.worker_default_target
+        remote_worker = chosen_target != "local"
+        try:
+            io_binding = storage_adapter.prepare_worker_io(
+                job_id=job_id,
+                input_key=job.storage_input_key if job.source_type == "upload" else None,
+                video_name=job.video_name,
+                remote_worker=remote_worker,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        spec = WorkerJobSpec(
+            job_id=job_id,
+            court_config=validated_court,
+            input_par_url=io_binding.input_par_url if job.source_type == "upload" else None,
+            youtube_url=job.source_youtube_url if job.source_type == "youtube" else None,
+            input_file=io_binding.input_file if job.source_type == "upload" else None,
+            result_par_url=io_binding.result_par_url,
+            output_tar=io_binding.output_tar,
+            video_name=job.video_name,
+            sport=job.sport,
+            detail_backend=job.detail_backend,
+            max_highlights=body.max_highlights,
+            highlight_budget=body.highlight_budget,
+            motion_before=body.motion_before,
+            motion_after=body.motion_after,
+            seed_percentile=body.seed_percentile,
+            allow_http=(cfg.public_base_url.startswith("http://127.0.0.1") or cfg.public_base_url.startswith("http://localhost")),
+        )
+
+        job_repo.update_job(
+            job_id,
+            requested_target=chosen_target,
+            court_json=validated_court,
+            storage_result_key=io_binding.result_key,
+            error_message=None,
+        )
+
+        if chosen_target == "local":
+            if run_local_in_background:
+                updated = job_repo.update_job(
+                    job_id,
+                    status=JobStatus.QUEUED,
+                    assigned_target="local",
+                    dispatch_attempts=[["local", "queued"]],
+                )
+                thread = threading.Thread(target=_run_local_job_sync, args=(job_id, spec), daemon=True)
+                thread.start()
+                return {"job": updated.to_public_dict()}
+            _run_local_job_sync(job_id, spec)
+            final = job_repo.get_job(job_id)
+            assert final is not None
+            return {"job": final.to_public_dict()}
+
+        try:
+            dispatch_res = worker_router.dispatch(spec, target=chosen_target)
+        except TargetUnavailableError as exc:
+            job_repo.update_job(job_id, status=JobStatus.FAILED, error_message=str(exc))
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        next_status = JobStatus.QUEUED if dispatch_res.status == "queued" else JobStatus.RUNNING
+        updated = job_repo.update_job(
+            job_id,
+            status=next_status,
+            assigned_target=dispatch_res.target,
+            remote_job_ref=dispatch_res.remote_ref,
+            dispatch_attempts=[[t, r] for t, r in dispatch_res.attempts],
+        )
+        return {"job": updated.to_public_dict()}
+
+    @app.get("/api/jobs")
+    def list_jobs(limit: int = 50, user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        bounded = max(1, min(limit, 200))
+        items = job_repo.list_jobs(requester_email=None if user.is_owner else user.email, limit=bounded)
+        return {"jobs": [j.to_public_dict() for j in items]}
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str, user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        return {"job": job.to_public_dict()}
+
+    @app.get("/api/jobs/{job_id}/files/{file_path:path}")
+    def download_local_result(job_id: str, file_path: str, user: UserSession = Depends(current_user)) -> FileResponse:
+        if not isinstance(result_publisher, LocalFolderPublisher):
+            raise HTTPException(status_code=404, detail="Local file serving is disabled in cloud publisher mode")
+        _check_job_access(job_repo.get_job(job_id), user)
+        try:
+            resolved = result_publisher.resolve_published_file(job_id, file_path)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="File not found") from None
+        return FileResponse(resolved)
+
+    # --- Optional Same-Origin Static Frontend (Zero Separate Frontend Pod) ---
+    index_html = cfg.frontend_dist_dir / "index.html"
+    assets_dir = cfg.frontend_dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+    if index_html.is_file():
+        @app.get("/")
+        def serve_index() -> FileResponse:
+            return FileResponse(index_html)
+
+    return app
+
+
+def _create_default_app() -> FastAPI:
+    return create_app()
+
+
+app = None  # Lazy ASGI factory: run with `uvicorn app.main:create_app --factory`

@@ -1,0 +1,11 @@
+# Copy to .sops.yaml and replace the age public key with your own (`age-keygen -o age.key`).
+# Keep age.key strictly outside git (mount on OCI server via SOPS_AGE_KEY_FILE).
+#
+# Usage:
+#   sops --encrypt backend/secrets.env > backend/secrets.enc.env
+#   sops exec-env backend/secrets.enc.env 'uv run --directory backend uvicorn app.main:app --host 0.0.0.0 --port 8000'
+
+creation_rules:
+  - path_regex: backend/.*\.enc\.(env|yaml|json)$
+    age: >-
+      age1replacewithyouractualpublickeyxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
