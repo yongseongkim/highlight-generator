@@ -4,9 +4,9 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 
-from highlight.discovery_candidates import sam_motion_seeds
-from highlight.fusion_signals import PROFILES, object_observations
-from highlight.model_evidence import stream_id, validate_stream
+from worker.highlight.discovery_candidates import sam_motion_seeds
+from worker.highlight.fusion_signals import PROFILES, object_observations
+from worker.highlight.model_evidence import stream_id, validate_stream
 
 
 def align_streams(streams: list[dict], cv_rows: list[dict]) -> list[dict]:

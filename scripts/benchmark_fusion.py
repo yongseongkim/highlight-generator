@@ -34,7 +34,7 @@ def main():
         monitor_log = (args.out_dir / "mac_monitor.log").open("w")
         monitor = subprocess.Popen([sys.executable, "-u", str(Path(__file__).with_name("monitor_mac.py")), str(args.out_dir),
                                     "--max-seconds", "3600"], stdout=monitor_log, stderr=subprocess.STDOUT)
-    command = [sys.executable, "-u", "-m", "highlight.fusion", str(args.video), "--out-dir", str(args.out_dir), *extra]
+    command = [sys.executable, "-u", "-m", "worker.highlight.fusion", str(args.video), "--out-dir", str(args.out_dir), *extra]
     started = time.perf_counter()
     peak = 0
     with (args.out_dir / "fusion.log").open("w") as log:

@@ -9,7 +9,7 @@ import time
 import numpy as np
 from ultralytics.models.sam import SAM3SemanticPredictor
 
-from highlight.video import resolve_device
+from worker.highlight.video import resolve_device
 
 DOWNLOAD_HINT = "uvx --from huggingface_hub hf download facebook/sam3 sam3.pt --local-dir models"
 

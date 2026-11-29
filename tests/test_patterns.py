@@ -6,9 +6,9 @@ import unittest
 
 import numpy as np
 
-from highlight.court import Court, load_net
-from highlight.pattern_signals import Action, action_bursts, highlight_candidates, mine_actions, sam_support, select_actions
-from highlight.patterns import already_sampled, load_evidence
+from worker.highlight.court import Court, load_net
+from worker.highlight.pattern_signals import Action, action_bursts, highlight_candidates, mine_actions, sam_support, select_actions
+from worker.highlight.patterns import already_sampled, load_evidence
 
 
 def fixture(swing=True, translation=False, scale=1):

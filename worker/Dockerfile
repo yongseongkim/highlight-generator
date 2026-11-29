@@ -24,7 +24,7 @@ COPY --from=uv-bin /uv /uvx /usr/local/bin/
 
 WORKDIR /app
 COPY .python-version pyproject.toml uv.lock ./
-COPY src ./src
+COPY worker ./worker
 
 # Install locked dependencies into /app/.venv and yt-dlp into /opt/uv-tools without altering uv.lock.
 RUN uv sync --frozen --no-dev \
@@ -65,7 +65,6 @@ COPY --from=builder /opt/uv-python /opt/uv-python
 COPY --from=builder /opt/uv-tools /opt/uv-tools
 COPY --from=builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app/src /app/src
 COPY worker ./worker
 COPY models/yolo11s-pose.pt /app/models/yolo11s-pose.pt
 COPY models/sam3.pt /app/models/sam3.pt

@@ -21,18 +21,19 @@ dependencies = [
 ]
 
 [project.scripts]
-highlight-pose = "highlight.extract_pose:main"
-highlight-detect = "highlight.detect:main"
-highlight-court = "highlight.court:main"
-highlight-patterns = "highlight.patterns:main"
-highlight-plays = "highlight.plays:main"
-highlight-fusion = "highlight.fusion:main"
-highlight-fusion-review = "highlight.fusion_review:main"
-highlight-discover = "highlight.discovery:main"
-highlight-model-import = "highlight.model_evidence:main"
+highlight-pose = "worker.highlight.extract_pose:main"
+highlight-detect = "worker.highlight.detect:main"
+highlight-court = "worker.highlight.court:main"
+highlight-patterns = "worker.highlight.patterns:main"
+highlight-plays = "worker.highlight.plays:main"
+highlight-fusion = "worker.highlight.fusion:main"
+highlight-fusion-review = "worker.highlight.fusion_review:main"
+highlight-discover = "worker.highlight.discovery:main"
+highlight-model-import = "worker.highlight.model_evidence:main"
 
 [tool.uv.build-backend]
-module-name = "highlight"
+module-name = "worker"
+module-root = ""
 
 # CUDA builds on NVIDIA platforms; macOS PyPI wheels include MPS. CLIP is pinned.
 [tool.uv.sources]

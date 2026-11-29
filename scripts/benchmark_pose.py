@@ -16,7 +16,7 @@ import psutil
 import torch
 import ultralytics
 
-from highlight.pose import load_poses
+from worker.highlight.pose import load_poses
 
 
 def main() -> None:
@@ -87,10 +87,10 @@ def main() -> None:
         output = args.out_dir / video.stem
         if (output / f"{video.stem}_poses.npz").exists():
             parser.error(f"Cached pose data exists: {output}")
-        command = [sys.executable, "-u", "-m", "highlight.extract_pose", str(video),
+        command = [sys.executable, "-u", "-m", "worker.highlight.extract_pose", str(video),
                    "--device", args.device, "--out-dir", str(output), "--no-overlay"]
         if args.pipeline in {"combined", "badminton"}:
-            command = [sys.executable, "-u", "-m", "highlight.detect", str(video),
+            command = [sys.executable, "-u", "-m", "worker.highlight.detect", str(video),
                        "--device", args.device, "--out-dir", str(output), "--sport", args.sport,
                        "--sam-model", str(args.sam_model), "--redo-pose", "--no-overlay", "--no-clips"]
         if args.pipeline == "badminton":

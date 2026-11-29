@@ -6,9 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-from highlight.discovery_plan import context_crops
-from highlight.discovery_sam import digest
-from highlight.pose import file_identity
+from worker.highlight.discovery_plan import context_crops
+from worker.highlight.discovery_sam import digest
+from worker.highlight.pose import file_identity
 
 
 class ObjectScout:
@@ -37,7 +37,7 @@ class ObjectScout:
         if self.detector is None:
             begin = time.perf_counter()
             if self.factory is None:
-                from highlight.objects import YoloObjects
+                from worker.highlight.objects import YoloObjects
                 self.detector = YoloObjects(self.model, self.device)
             else:
                 self.detector = self.factory()

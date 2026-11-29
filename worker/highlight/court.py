@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from highlight.court_geometry import draw_geometry, geometry_label, load_calibration
+from worker.highlight.court_geometry import draw_geometry, geometry_label, load_calibration
 
 
 @dataclass

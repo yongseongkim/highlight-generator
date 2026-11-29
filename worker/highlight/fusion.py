@@ -15,18 +15,18 @@ import cv2
 import imageio_ffmpeg
 import numpy as np
 
-from highlight.badminton import _crop_box
-from highlight.court import Court, load_net, load_polygon
-from highlight.court_geometry import draw_geometry, geometry_label, load_calibration
-from highlight.discovery_sam import detail_source
-from highlight.discovery_signals import source_poses, video_metadata
-from highlight.discovery_candidates import select_candidates
-from highlight.fusion_signals import PROFILES, DenseCv, ObjectTracklets, PoseIndex, RateSampler, evidence_packet, mark_stationary_sam, object_observations
-from highlight.patterns import _cut_review_clip, _reel, already_sampled, load_evidence
-from highlight.pose import FramePoses, file_identity
-from highlight.model_evidence import load_streams, document
-from highlight.model_mix import observation_rows, coverage as model_coverage
-from highlight.viz import draw_poses
+from worker.highlight.badminton import _crop_box
+from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.court_geometry import draw_geometry, geometry_label, load_calibration
+from worker.highlight.discovery_sam import detail_source
+from worker.highlight.discovery_signals import source_poses, video_metadata
+from worker.highlight.discovery_candidates import select_candidates
+from worker.highlight.fusion_signals import PROFILES, DenseCv, ObjectTracklets, PoseIndex, RateSampler, evidence_packet, mark_stationary_sam, object_observations
+from worker.highlight.patterns import _cut_review_clip, _reel, already_sampled, load_evidence
+from worker.highlight.pose import FramePoses, file_identity
+from worker.highlight.model_evidence import load_streams, document
+from worker.highlight.model_mix import observation_rows, coverage as model_coverage
+from worker.highlight.viz import draw_poses
 
 
 def dump(path: Path, value) -> None:
@@ -65,7 +65,7 @@ def keyframe_plan(units: list[dict], pose_index: PoseIndex, frame_count: int | N
 
 def refine_sam(video: Path, units: list[dict], index: PoseIndex, details: list[dict], model: Path,
                device: str | None, budget: int) -> tuple[list[dict], dict]:
-    from highlight.sam import Sam3, require_weights
+    from worker.highlight.sam import Sam3, require_weights
     if not len(index.frames):
         return [], {"sam_calls": 0, "sam_load_s": 0., "sam_inference_s": 0.}
     plan = []
@@ -325,7 +325,7 @@ def main(argv: list[str] | None = None) -> None:
         cached_objects = {row["frame_index"]: row for row in
                           (json.loads(line) for line in (args.object_evidence.parent / cached_manifest["outputs"]["objects"]).read_text().splitlines())}
     if args.object_model and args.max_object_calls:
-        from highlight.objects import YoloObjects
+        from worker.highlight.objects import YoloObjects
         detector = YoloObjects(args.object_model, args.device)
         native_classes = list(detector.model.names.values())
     coverage = {"sport": args.sport, "object_model_status": "loaded" if detector else "not_run",

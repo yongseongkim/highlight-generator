@@ -8,9 +8,9 @@ import time
 import cv2
 import numpy as np
 
-from highlight.fusion_signals import DenseCv, PROFILES, PoseIndex
-from highlight.pose import file_identity, load_poses
-from highlight.motion import motion_samples, find_seeds
+from worker.highlight.fusion_signals import DenseCv, PROFILES, PoseIndex
+from worker.highlight.pose import file_identity, load_poses
+from worker.highlight.motion import motion_samples, find_seeds
 
 
 def video_metadata(video: Path) -> dict:

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from highlight.signals import CueSeries
+from worker.highlight.signals import CueSeries
 
 
 @dataclass(frozen=True)

@@ -5,8 +5,8 @@ import unittest
 
 import numpy as np
 
-from highlight.court import Court
-from highlight.court_geometry import BADMINTON_LINES, draw_geometry, load_calibration, project
+from worker.highlight.court import Court
+from worker.highlight.court_geometry import BADMINTON_LINES, draw_geometry, load_calibration, project
 
 
 class CourtGeometryTests(unittest.TestCase):

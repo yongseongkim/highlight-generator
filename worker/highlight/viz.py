@@ -7,10 +7,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from highlight.candidates import Window, window_at
-from highlight.pose import SKELETON, FramePoses
-from highlight.shots import BallSample, Hoop, ShotResult
-from highlight.video import open_video, resolve_device
+from worker.highlight.candidates import Window, window_at
+from worker.highlight.pose import SKELETON, FramePoses
+from worker.highlight.shots import BallSample, Hoop, ShotResult
+from worker.highlight.video import open_video, resolve_device
 
 # BGR colors, one per track ID (cycled).
 PALETTE = (

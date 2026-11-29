@@ -12,9 +12,9 @@ import math
 
 import numpy as np
 
-from highlight.court import Court
-from highlight.game_units import GameUnit, SportEvent
-from highlight.pattern_signals import _median3, _segments
+from worker.highlight.court import Court
+from worker.highlight.game_units import GameUnit, SportEvent
+from worker.highlight.pattern_signals import _median3, _segments
 
 
 def motion_samples(poses: dict, court: Court) -> tuple[list[dict], dict]:

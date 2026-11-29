@@ -11,17 +11,17 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from highlight.court import Court
-from highlight.discovery import main as discover
-from highlight.discovery_candidates import candidate_union, select_candidates
-from highlight.discovery_objects import ObjectScout
-from highlight.discovery_signals import empty_poses, video_metadata
-from highlight.fusion import main as fuse
-from highlight.fusion_review import validate_reviews
-from highlight.fusion_signals import PoseIndex
-from highlight.model_evidence import document, import_csv, load_streams, main as import_main, validate_stream
-from highlight.model_mix import align_streams, annotate_units, motion_seeds, observation_rows
-from highlight.sam import Detection
+from worker.highlight.court import Court
+from worker.highlight.discovery import main as discover
+from worker.highlight.discovery_candidates import candidate_union, select_candidates
+from worker.highlight.discovery_objects import ObjectScout
+from worker.highlight.discovery_signals import empty_poses, video_metadata
+from worker.highlight.fusion import main as fuse
+from worker.highlight.fusion_review import validate_reviews
+from worker.highlight.fusion_signals import PoseIndex
+from worker.highlight.model_evidence import document, import_csv, load_streams, main as import_main, validate_stream
+from worker.highlight.model_mix import align_streams, annotate_units, motion_seeds, observation_rows
+from worker.highlight.sam import Detection
 
 
 def court():
@@ -232,7 +232,7 @@ class MixIntegrationTests(unittest.TestCase):
             out, replay, fused = root/"mixed", root/"replay", root/"fusion"
             common = [str(video),"--sport","badminton","--court",str(config),"--sam-model",str(model),
                       "--max-sam-calls","8","--motion-threshold",".5","--cv-width","160"]
-            with patch("highlight.objects.YoloObjects",FixtureDetector), patch("highlight.sam.Sam3",FixtureDetector), contextlib.redirect_stdout(io.StringIO()):
+            with patch("worker.highlight.objects.YoloObjects",FixtureDetector), patch("worker.highlight.sam.Sam3",FixtureDetector), contextlib.redirect_stdout(io.StringIO()):
                 discover([*common,"--object-model",str(model),"--max-object-calls","8",
                           "--model-evidence",str(evidence),"--out-dir",str(out)])
             report = json.loads((out/"discovery.json").read_text())
@@ -244,8 +244,8 @@ class MixIntegrationTests(unittest.TestCase):
             self.assertEqual(len(report["coverage"]["models"]),2)
             requests = json.loads((out/"sam_requests.json").read_text())
             self.assertTrue(any(r["reason"] == "model_motion_candidate" for r in requests))
-            with patch("highlight.objects.YoloObjects",side_effect=AssertionError("replay must not load YOLO")), \
-                 patch("highlight.sam.Sam3",side_effect=AssertionError("replay must not load SAM")), contextlib.redirect_stdout(io.StringIO()):
+            with patch("worker.highlight.objects.YoloObjects",side_effect=AssertionError("replay must not load YOLO")), \
+                 patch("worker.highlight.sam.Sam3",side_effect=AssertionError("replay must not load SAM")), contextlib.redirect_stdout(io.StringIO()):
                 discover([*common,"--sam-cache",str(out/"sam-cache.jsonl"),"--model-evidence",str(out/"model_evidence.json"),"--out-dir",str(replay)])
                 fuse([str(video),"--sport","badminton","--court",str(config),"--candidates",str(out/"discovery.json"),
                       "--sam-evidence",str(out/"sam_evidence.json"),"--cv-width","160","--output-width","160", "--output-fps","10","--out-dir",str(fused)])

@@ -6,10 +6,10 @@ from collections import defaultdict
 
 import numpy as np
 
-from highlight.badminton_events import player_foot
-from highlight.court import Court
-from highlight.game_units import SportEvent
-from highlight.pattern_signals import _median3
+from worker.highlight.badminton_events import player_foot
+from worker.highlight.court import Court
+from worker.highlight.game_units import SportEvent
+from worker.highlight.pattern_signals import _median3
 
 
 def court_activity(poses: dict, court: Court) -> list[dict]:

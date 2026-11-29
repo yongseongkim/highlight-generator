@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from highlight.candidates import Window, window_at
-from highlight.sam import Sam3
-from highlight.video import open_video
+from worker.highlight.candidates import Window, window_at
+from worker.highlight.sam import Sam3
+from worker.highlight.video import open_video
 
 BALL = "basketball"
 HOOP = "basketball hoop"

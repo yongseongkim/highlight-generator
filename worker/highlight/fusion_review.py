@@ -6,7 +6,7 @@ import html
 import json
 from pathlib import Path
 
-from highlight.patterns import _reel
+from worker.highlight.patterns import _reel
 
 
 def validate_reviews(reviews: list[dict], packets: list[dict]) -> list[dict]:

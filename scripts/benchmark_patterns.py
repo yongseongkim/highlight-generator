@@ -61,13 +61,13 @@ def main():
         evidence = args.sam_root / name / f"{name}_patterns.json"
         if not evidence.exists():
             evidence = args.sam_root / name / f"{name}_highlights.json"
-        command = [sys.executable, "-u", "-m", "highlight.patterns", str(video),
+        command = [sys.executable, "-u", "-m", "worker.highlight.patterns", str(video),
                    "--poses", str(args.pose_root / name / f"{name}_poses.npz"),
                    "--sam-evidence", str(evidence),
                    "--out-dir", str(output), "--device", args.device, "--max-highlights", str(args.max_highlights),
                    "--highlight-budget", str(args.highlight_budget), "--max-sam-calls", str(args.max_sam_calls)]
         if args.motion_seeds:
-            command = [sys.executable, "-u", "-m", "highlight.plays", str(video), "--sport", "badminton", "--motion-seeds",
+            command = [sys.executable, "-u", "-m", "worker.highlight.plays", str(video), "--sport", "badminton", "--motion-seeds",
                        "--poses", str(args.pose_root / name / f"{name}_poses.npz"), "--sam-evidence", str(evidence),
                        "--out-dir", str(output), "--max-highlights", str(args.max_highlights),
                        "--highlight-budget", str(args.highlight_budget)]

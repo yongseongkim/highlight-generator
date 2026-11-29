@@ -12,12 +12,12 @@ import time
 import cv2
 import numpy as np
 
-from highlight import extract_pose
-from highlight.badminton_events import Moment, keyframe_plan, rank_moments
-from highlight.court import inspect_court
-from highlight.pose import load_poses
-from highlight.sam import Sam3, require_weights
-from highlight.video import resolve_device
+from worker.highlight import extract_pose
+from worker.highlight.badminton_events import Moment, keyframe_plan, rank_moments
+from worker.highlight.court import inspect_court
+from worker.highlight.pose import load_poses
+from worker.highlight.sam import Sam3, require_weights
+from worker.highlight.video import resolve_device
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -156,7 +156,7 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
         if args.detail_backend == "sam3":
             detector = Sam3(args.sam_model, device=device)
         else:
-            from highlight.objects import YoloObjects
+            from worker.highlight.objects import YoloObjects
             detector = YoloObjects(args.object_model, device=device)
         t1 = time.perf_counter()
         details = analyze_details(args.video, poses, moments, plan, detector, args.detail_prompts,

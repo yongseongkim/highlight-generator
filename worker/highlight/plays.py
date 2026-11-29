@@ -14,13 +14,13 @@ import math
 from pathlib import Path
 import time
 
-from highlight.activity import activity_events, court_activity
-from highlight.court import Court, load_net, load_polygon
-from highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
-from highlight.motion import expand_seeds, find_seeds, motion_samples
-from highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from highlight.patterns import _cut_review_clip, _reel, load_evidence
-from highlight.pose import file_identity, load_poses
+from worker.highlight.activity import activity_events, court_activity
+from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
+from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
+from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
+from worker.highlight.patterns import _cut_review_clip, _reel, load_evidence
+from worker.highlight.pose import file_identity, load_poses
 
 
 def read_events(path: Path, video: Path, sport: str) -> list[SportEvent]:
