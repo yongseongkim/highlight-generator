@@ -8,8 +8,8 @@ import time
 import numpy as np
 from ultralytics import YOLO
 
-from highlight.sam import Detection
-from highlight.video import resolve_device
+from worker.highlight.sam import Detection
+from worker.highlight.video import resolve_device
 
 
 class YoloObjects:

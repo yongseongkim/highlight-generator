@@ -41,7 +41,7 @@ def _is_strictly_convex_quad(points: list[tuple[float, float]]) -> bool:
 def validate_court_config(config: Any) -> dict[str, Any]:
     """Validate court.json before downloading video or booting GPU inference.
 
-    Matches `highlight.court.load_polygon` and `highlight.court.load_net` rules
+    Matches `worker.highlight.court.load_polygon` and `worker.highlight.court.load_net` rules
     without requiring OpenCV so both backend and worker can reject bad polygons fast.
     """
     if not isinstance(config, dict):

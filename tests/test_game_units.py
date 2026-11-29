@@ -6,10 +6,10 @@ import unittest
 import cv2
 import numpy as np
 
-from highlight.activity import activity_events
-from highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
-from highlight.pattern_signals import Action
-from highlight.plays import main as plays_main, read_events
+from worker.highlight.activity import activity_events
+from worker.highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
+from worker.highlight.pattern_signals import Action
+from worker.highlight.plays import main as plays_main, read_events
 
 
 def event(time, kind, court="main", verified=True, **kwargs):

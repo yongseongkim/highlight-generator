@@ -8,9 +8,9 @@ import math
 
 import numpy as np
 
-from highlight.discovery_plan import spread
-from highlight.discovery_sam import detail_source, validate_detail
-from highlight.fusion_signals import object_observations
+from worker.highlight.discovery_plan import spread
+from worker.highlight.discovery_sam import detail_source, validate_detail
+from worker.highlight.fusion_signals import object_observations
 
 
 def observations(details: list[dict], index, meta: dict) -> list[dict]:

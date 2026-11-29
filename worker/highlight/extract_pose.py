@@ -9,16 +9,21 @@ Writes <out-dir>/<video>_poses.npz (see pose.save_poses) and, unless --no-overla
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
 import cv2
 
-from highlight.pose import PoseDetector, file_identity, save_poses
-from highlight.video import open_video, resolve_device
-from highlight.viz import draw_poses
+from worker.highlight.pose import PoseDetector, file_identity, save_poses
+from worker.highlight.video import open_video, resolve_device
+from worker.highlight.viz import draw_poses
 
-MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+MODELS_DIR = (
+    Path(os.environ["HIGHLIGHT_MODELS_DIR"])
+    if os.environ.get("HIGHLIGHT_MODELS_DIR")
+    else Path(__file__).resolve().parents[2] / "models"
+)
 
 
 def model_path(value: str | Path) -> Path:

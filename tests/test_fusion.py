@@ -8,10 +8,10 @@ import unittest
 import cv2
 import numpy as np
 
-from highlight.court import Court
-from highlight.fusion import REVIEW_SCHEMA, main
-from highlight.fusion_review import validate_reviews
-from highlight.fusion_signals import PROFILES, DenseCv, ObjectTracklets, PoseIndex, RateSampler, evidence_packet, mark_stationary_sam, object_observations
+from worker.highlight.court import Court
+from worker.highlight.fusion import REVIEW_SCHEMA, main
+from worker.highlight.fusion_review import validate_reviews
+from worker.highlight.fusion_signals import PROFILES, DenseCv, ObjectTracklets, PoseIndex, RateSampler, evidence_packet, mark_stationary_sam, object_observations
 
 
 def fixture():

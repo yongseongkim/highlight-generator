@@ -288,10 +288,10 @@ def build_detect_command(
     detect_dir: Path,
     python_executable: str | None = None,
 ) -> list[str]:
-    """Construct the `highlight.detect` command for badminton pose + optional SAM3 extraction."""
+    """Construct the `worker.highlight.detect` command for badminton pose + optional SAM3 extraction."""
     py = python_executable or sys.executable
     cmd = [
-        py, "-m", "highlight.detect",
+        py, "-m", "worker.highlight.detect",
         str(video_path),
         "--sport", config.sport,
         "--device", config.device,
@@ -321,13 +321,13 @@ def build_plays_command(
     plays_dir: Path,
     python_executable: str | None = None,
 ) -> list[str]:
-    """Construct the `highlight.plays --motion-seeds --reel` command from cached detect outputs."""
+    """Construct the `worker.highlight.plays --motion-seeds --reel` command from cached detect outputs."""
     py = python_executable or sys.executable
     stem = video_path.stem
     poses_path = detect_dir / f"{stem}_poses.npz"
     highlights_path = detect_dir / f"{stem}_highlights.json"
     cmd = [
-        py, "-m", "highlight.plays",
+        py, "-m", "worker.highlight.plays",
         str(video_path),
         "--sport", config.sport,
         "--motion-seeds",

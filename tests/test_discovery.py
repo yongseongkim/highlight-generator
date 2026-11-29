@@ -10,17 +10,17 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from highlight.court import Court
-from highlight.discovery import main
-from highlight.discovery_candidates import candidate_union, observations, sam_motion_seeds, select_candidates
-from highlight.discovery_plan import Probe, context_crops, cv_peaks, detail_crop, refinement_probes, reservations, sampling_coverage, scout_probes, uncertainty_probes
-from highlight.discovery_sam import SamExecutor
-from highlight.discovery_signals import empty_poses, video_metadata
-from highlight.fusion import main as fusion_main
-from highlight.fusion_review import validate_reviews
-from highlight.fusion_signals import PoseIndex
-from highlight.patterns import load_evidence
-from highlight.sam import Detection
+from worker.highlight.court import Court
+from worker.highlight.discovery import main
+from worker.highlight.discovery_candidates import candidate_union, observations, sam_motion_seeds, select_candidates
+from worker.highlight.discovery_plan import Probe, context_crops, cv_peaks, detail_crop, refinement_probes, reservations, sampling_coverage, scout_probes, uncertainty_probes
+from worker.highlight.discovery_sam import SamExecutor
+from worker.highlight.discovery_signals import empty_poses, video_metadata
+from worker.highlight.fusion import main as fusion_main
+from worker.highlight.fusion_review import validate_reviews
+from worker.highlight.fusion_signals import PoseIndex
+from worker.highlight.patterns import load_evidence
+from worker.highlight.sam import Detection
 
 
 def court():
@@ -242,7 +242,7 @@ class DiscoveryIntegrationTests(unittest.TestCase):
             common = [str(video), "--sport","badminton","--court",str(config),"--sam-model",str(model),
                       "--max-sam-calls","8","--motion-threshold",".5","--cv-width","160"]
             VisibleRectangleDetector.loads = 0
-            with patch("highlight.sam.Sam3", VisibleRectangleDetector), contextlib.redirect_stdout(io.StringIO()):
+            with patch("worker.highlight.sam.Sam3", VisibleRectangleDetector), contextlib.redirect_stdout(io.StringIO()):
                 main([*common,"--out-dir",str(output)])
                 loads = VisibleRectangleDetector.loads
                 main([*common,"--out-dir",str(replay),"--sam-cache",str(output/"sam-cache.jsonl")])
@@ -279,7 +279,7 @@ class DiscoveryIntegrationTests(unittest.TestCase):
             config.write_text(json.dumps({"polygon": court().polygon}))
             common = [str(video),"--sport","badminton","--court",str(config),"--plan-only", "--sam-model",str(root/"absent.pt")]
             output = root/"plan"
-            with patch("highlight.sam.Sam3", side_effect=AssertionError("No model")), contextlib.redirect_stdout(io.StringIO()):
+            with patch("worker.highlight.sam.Sam3", side_effect=AssertionError("No model")), contextlib.redirect_stdout(io.StringIO()):
                 main([*common,"--out-dir",str(output)])
             report = json.loads((output/"discovery.json").read_text())
             self.assertEqual(report["timing"]["sam_calls"], 0)

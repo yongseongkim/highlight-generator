@@ -20,16 +20,16 @@ import cv2
 import imageio_ffmpeg
 import numpy as np
 
-from highlight.badminton import analyze_details
-from highlight.badminton_events import Moment, keyframe_plan
-from highlight.candidates import Window
-from highlight.court import Court, load_net, load_polygon
-from highlight.extract_pose import MODELS_DIR
-from highlight.pattern_signals import Action, action_bursts, highlight_candidates, mine_actions, sam_support, select_actions
-from highlight.pose import FramePoses, file_identity, load_poses
-from highlight.sam import Sam3, require_weights
-from highlight.video import resolve_device
-from highlight.viz import draw_poses
+from worker.highlight.badminton import analyze_details
+from worker.highlight.badminton_events import Moment, keyframe_plan
+from worker.highlight.candidates import Window
+from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.extract_pose import MODELS_DIR
+from worker.highlight.pattern_signals import Action, action_bursts, highlight_candidates, mine_actions, sam_support, select_actions
+from worker.highlight.pose import FramePoses, file_identity, load_poses
+from worker.highlight.sam import Sam3, require_weights
+from worker.highlight.video import resolve_device
+from worker.highlight.viz import draw_poses
 
 
 def load_evidence(path: Path, video: Path, seen: set[Path] | None = None) -> tuple[dict, list[dict]]:

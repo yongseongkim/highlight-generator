@@ -375,10 +375,10 @@ class BackendApiEndToEndTests(unittest.TestCase):
             def fake_worker_cli(cmd: list[str]) -> None:
                 out_dir = Path(cmd[cmd.index("--out-dir") + 1])
                 stem = Path(cmd[3]).stem
-                if cmd[2] == "highlight.detect":
+                if cmd[2] == "worker.highlight.detect":
                     (out_dir / f"{stem}_poses.npz").write_bytes(b"npz-local")
                     (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
-                elif cmd[2] == "highlight.plays":
+                elif cmd[2] == "worker.highlight.plays":
                     (out_dir / f"{stem}_plays.mp4").write_bytes(b"reel-local")
                     (out_dir / f"{stem}_play1_motion_candidate.mp4").write_bytes(b"clip1-local")
                     (out_dir / "review.html").write_text("<html>review</html>", encoding="utf-8")

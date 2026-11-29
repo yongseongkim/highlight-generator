@@ -14,7 +14,7 @@ from ultralytics.trackers.track import TRACKER_MAP
 from ultralytics.utils import YAML, IterableSimpleNamespace
 from ultralytics.utils.checks import check_yaml
 
-from highlight.video import resolve_device
+from worker.highlight.video import resolve_device
 
 # COCO keypoint order used by YOLO pose models.
 KEYPOINT_NAMES = (

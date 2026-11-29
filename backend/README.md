@@ -1,28 +1,79 @@
 # highlight-generator 백엔드 (`backend/`)
 
-OCI 단일 서버 또는 로컬 머신(Mac·Windows PC)에서 실행하는 경량 FastAPI + PostgreSQL 제어 서버입니다.
-PyTorch·CUDA 의존성을 전혀 포함하지 않으며, 스토리지(`local`/`oci`), 워커 실행(`local`/`windows`/`gcp`/`tencent`/`auto`), 결과 발행(`local`/`gdrive`)을 환경 변수로 전환합니다.
+OCI 단일 컨테이너 또는 로컬 머신(Mac·Windows PC)에서 실행하는 경량 FastAPI + PostgreSQL 제어 서버입니다.
+PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist/` 정적 파일까지 Same-Origin으로 함께 서빙할 수 있습니다.
 
-## 로컬 실행 (Docker PostgreSQL + 로컬 GPU)
+## 모듈 구성
+
+| 파일 | 역할 |
+| --- | --- |
+| `app/config.py` | 환경 변수 기반 `Settings` (`AUTH_MODE`, `STORAGE_MODE`, `PUBLISHER_MODE`, `WORKER_DEFAULT_TARGET`, 동시성·일일 한도) |
+| `app/models.py` | `JobStatus` 상태 열거형, `JobRecord`, `WorkerHeartbeatRecord`, `UserSession` |
+| `app/db/schema.sql` | PostgreSQL DDL (`jobs` JSONB·인덱스, `worker_heartbeats`) |
+| `app/db/postgres.py` | `psycopg` v3 + `psycopg_pool` 저장소; `FOR UPDATE SKIP LOCKED` 기반 원자적 작업 선점 |
+| `app/db/repository.py` | `JobRepository` 프로토콜 및 단위 테스트용 `InMemoryJobRepository` |
+| `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + `ALLOWED_EMAILS`), HMAC-SHA256 `HttpOnly` 세션 쿠키, 워커 `Bearer` 토큰 검증 |
+| `app/preview.py` | `ffmpeg` 초반 1프레임 JPEG 추출, GPU 기동 전 `court.json` 볼록성·면적 사전 검증 |
+| `app/storage.py` | `StorageAdapter` 인터페이스: `LocalDiskStorage`(로컬 디스크 `PUT`) · `OciParStorage`(15분/1시간 단일 오브젝트 PAR) |
+| `app/publisher.py` | 경로 탈출 차단 `safe_extract_tar`, `LocalFolderPublisher`, 본인 Google One OAuth(`drive.file`) 기반 `GoogleDrivePublisher` |
+| `app/runner.py` | PostgreSQL 기반 `PostgresWindowsDispatcher`, GCP Batch REST, Tencent CVM TC3-HMAC-SHA256, `LocalWorkerDispatcher`를 `WorkerRouter`로 연결 |
+| `app/main.py` | FastAPI 라우트, 접근 제어, 작업 최종 발행·임시 파일 정리(`finalize_job_result`), `frontend/dist` 정적 서빙 |
+| `scripts/auth_gdrive.py` | 최초 1회 본인 Google One 계정의 `drive.file` Refresh Token 발급용 CLI |
+
+---
+
+## 핵심 처리 로직
+
+### 1. 작업 상태 머신
+
+`CREATED` → `UPLOADED` → `PREVIEW_READY` → `QUEUED` → `RUNNING` → `PUBLISHING` → `DONE` (오류 시 `FAILED`)
+
+1. `POST /api/jobs`: 파일 업로드 작업이면 `StorageAdapter.prepare_upload()`가 업로드용 `PUT` URL(로컬은 `/api/jobs/{id}/upload`, 클라우드는 15분 만료 OCI 쓰기 PAR)을 반환합니다. YouTube 작업은 바로 `PREVIEW_READY`가 됩니다.
+2. `POST /api/jobs/{id}/uploaded`: `ffmpeg`로 초반 프레임 1장을 추출해 `GET /api/jobs/{id}/preview.jpg`로 제공합니다.
+3. `POST /api/jobs/{id}/start`:
+   - GPU를 띄우기 전에 `validate_court_payload()`로 볼록 사각형·면적 0.5% 이상 조건을 검사합니다.
+   - 진행 중인 작업 수(`MAX_CONCURRENT_JOBS`)와 최근 24시간 시작된 작업 수(`MAX_DAILY_JOBS`, 초안 상태 제외)를 확인합니다.
+   - `WorkerRouter`가 명시 대상 또는 `auto`(`windows` → `gcp` → `tencent`) 순서로 작업을 배정합니다.
+4. 완료 발행(`finalize_job_result`):
+   - `result.tar`를 수신해 `safe_extract_tar()`로 안전하게 해제한 뒤 `ResultPublisher`로 발행하고, OCI/로컬 임시 버퍼(`input`, `result.tar`)를 삭제합니다.
+
+### 2. Google 로그인과 비공개 Google Drive 권한 분리
+
+- **웹 로그인 (`app/auth.py`)**: `openid email profile` 스코프만 요청하고 `email_verified == true` 및 `ALLOWED_EMAILS` 포함 여부를 검사합니다. 일반 사용자는 본인 작업만, 소유자(`OWNER_EMAIL`)는 전체 작업을 조회합니다.
+- **비공개 Drive 발행 (`app/publisher.py`)**: 개인 Google 계정은 GCP Service Account 저장 용량이 0바이트이므로, 본인 Google One 계정의 **OAuth 2.0(`drive.file` 스코프, 동의 화면 `Production` 게시)**으로 Drive API v3를 직접 호출합니다.
+  - 경기별 비공개 폴더를 생성해 합본·클립·`review.html`·`*_poses.npz`를 올리면 **본인이 항상 소유자(전체 권한)**를 유지합니다.
+  - 요청자가 본인이 아닐 때만 해당 폴더에 `permissions.create(type="user", role="reader", sendNotificationEmail=False)`를 1회 호출해 본인 외에는 요청자 이메일만 볼 수 있게 제한합니다.
+
+### 3. Windows PC 풀 큐와 보안 (`FOR UPDATE SKIP LOCKED`)
+
+- 집 Windows PC의 `worker.poll_agent`는 `Authorization: Bearer <WORKER_TOKEN>`으로 `/api/worker/heartbeat` · `/claim` · `/complete`를 호출합니다.
+- `claim_next_queued_job()`은 단일 PostgreSQL CTE 안에서 `FOR UPDATE SKIP LOCKED`로 대기 작업을 1건 잠그고 `RUNNING`으로 전환함과 동시에 **`worker_env = NULL`로 즉시 삭제**해 단기 PAR 토큰이 DB에 남지 않게 합니다.
+
+---
+
+## API 엔드포인트 요약
+
+| 그룹 | 엔드포인트 | 설명 |
+| --- | --- | --- |
+| 인증 · 상태 | `GET /api/health`, `GET /api/me`, `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | 세션 확인, Google OAuth 로그인·콜백, 로그아웃 |
+| 작업 관리 | `POST /api/jobs`, `PUT /api/jobs/{id}/upload`, `POST /api/jobs/{id}/uploaded`, `GET /api/jobs/{id}/preview.jpg`, `POST /api/jobs/{id}/start`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/files/{path}` | 업로드·미리보기·코트 제출·목록 조회·로컬 결과 다운로드 |
+| 워커 관리 | `GET /api/workers`, `POST /api/worker/heartbeat`, `POST /api/worker/claim`, `POST /api/worker/complete` | 워커 온라인 상태 조회 및 Windows PC 아웃바운드 폴링 |
+
+---
+
+## 로컬 실행 (Docker PostgreSQL)
 
 ```sh
-# 1. 로컬 PostgreSQL 16 기동
 docker compose -f backend/docker-compose.yml up -d
-
-# 2. 의존성 설치 (uv)
 uv sync --directory backend
-
-# 3. 환경 파일 준비 (.env는 git 제외)
 cp backend/.env.example backend/.env
-
-# 4. 백엔드 실행 (저장소 루트를 PYTHONPATH에 포함해 worker.dispatch 공유)
 PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --reload --port 8000
 ```
 
 ## OCI + `sops` 운영 실행
 
-* 기존 OCI 인프라의 PostgreSQL 연결 문자열(`DATABASE_URL`)과 시크릿(GCP SA JSON Base64, Google OAuth, 본인 Google Drive Refresh Token, `WORKER_TOKEN`)을 **`sops` + `age`**로 암호화해 관리합니다([.sops.yaml.example](.sops.yaml.example)).
-* 최초 1회 본인 Google One 계정의 `drive.file` Refresh Token 발급:
+- 기존 OCI PostgreSQL 연결 문자열과 시크릿(GCP SA JSON Base64, Google OAuth, 본인 Drive Refresh Token, `WORKER_TOKEN`)은 **`sops` + `age`**로 암호화합니다([.sops.yaml.example](.sops.yaml.example)).
+- 최초 1회 본인 Google Drive `drive.file` Refresh Token 발급:
 
 ```sh
 uv run --directory backend python scripts/auth_gdrive.py \
@@ -30,20 +81,13 @@ uv run --directory backend python scripts/auth_gdrive.py \
   --client-secret "<GDRIVE_CLIENT_SECRET>"
 ```
 
-* 복호화 주입 실행 예:
+- 복호화 주입 실행 및 테스트:
 
 ```sh
 SOPS_AGE_KEY_FILE=/etc/highlight/age.key \
   sops exec-env backend/secrets.enc.env \
   'PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000'
+
+# 단위 테스트
+PYTHONPATH=. uv run --directory backend python -m unittest discover -s tests -v
 ```
-
-## 핵심 API 계약
-
-* **인증**: `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout`, `GET /api/me`
-  * `AUTH_MODE=google`: `openid email profile` 스코프로 `email_verified`와 `ALLOWED_EMAILS` 확인
-  * `AUTH_MODE=local`: 로컬 단일 사용자 모드(Google OAuth 없이 즉시 실행)
-* **작업 수명주기**: `POST /api/jobs` → (`PUT /api/jobs/{id}/upload` 또는 OCI PAR) → `POST /api/jobs/{id}/uploaded` → `GET /api/jobs/{id}/preview.jpg` → `POST /api/jobs/{id}/start` → `GET /api/jobs` / `GET /api/jobs/{id}`
-* **Windows PC 풀 워커 (`Authorization: Bearer <WORKER_TOKEN>`)**:
-  * `POST /api/worker/heartbeat` · `POST /api/worker/claim` (PostgreSQL `FOR UPDATE SKIP LOCKED`로 원자적 배정 + `worker_env` 즉시 삭제) · `POST /api/worker/complete`
-* **비공개 Google Drive 권한**: 본인 Google One 계정이 폴더 소유자를 유지하고, 요청자가 본인이 아닐 때만 해당 경기 폴더에 `permissions.create(type=user, role=reader, sendNotificationEmail=false)`를 1회 호출합니다.

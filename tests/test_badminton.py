@@ -10,13 +10,13 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from highlight.badminton import analyze_details
-from highlight.badminton_events import Moment, keyframe_plan, rank_moments
-from highlight.candidates import Window
-from highlight.court import Court, find_lines, load_polygon
-from highlight.detect import _poses_match, main as detect_main
-from highlight.pose import file_identity, save_poses
-from highlight.sam import Detection
+from worker.highlight.badminton import analyze_details
+from worker.highlight.badminton_events import Moment, keyframe_plan, rank_moments
+from worker.highlight.candidates import Window
+from worker.highlight.court import Court, find_lines, load_polygon
+from worker.highlight.detect import _poses_match, main as detect_main
+from worker.highlight.pose import file_identity, save_poses
+from worker.highlight.sam import Detection
 
 
 def poses_fixture(seconds=20, moving=True, x=100):
@@ -200,7 +200,7 @@ class ExistingSportTests(unittest.TestCase):
 
             argv = [str(video), "--sport", "football", "--model", str(model), "--out-dir", str(root),
                     "--no-sam", "--no-overlay", "--no-clips"]
-            with patch("highlight.detect.resolve_device", return_value="mps"), patch("highlight.detect.extract_pose.main", side_effect=fake_extract):
+            with patch("worker.highlight.detect.resolve_device", return_value="mps"), patch("worker.highlight.detect.extract_pose.main", side_effect=fake_extract):
                 detect_main(argv)
                 detect_main(argv)
             self.assertEqual(len(calls), 1)

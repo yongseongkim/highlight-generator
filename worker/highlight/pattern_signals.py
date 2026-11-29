@@ -12,8 +12,8 @@ import math
 
 import numpy as np
 
-from highlight.badminton_events import player_foot
-from highlight.court import Court
+from worker.highlight.badminton_events import player_foot
+from worker.highlight.court import Court
 
 
 @dataclass

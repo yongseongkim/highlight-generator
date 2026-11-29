@@ -26,16 +26,16 @@ from pathlib import Path
 
 import imageio_ffmpeg
 
-from highlight import extract_pose
-from highlight.candidates import SPORTS, find_windows
-from highlight.pose import file_identity, load_poses, poses_by_frame
-from highlight.sam import Sam3, require_weights
-from highlight.shots import analyze_shots
-from highlight.signals import cue_series
-from highlight.viz import render_shot_videos
-from highlight.video import resolve_device
-from highlight.badminton import add_arguments, run as run_badminton, validate_args as validate_badminton
-from highlight.game_units import SportEvent, scoring_units
+from worker.highlight import extract_pose
+from worker.highlight.candidates import SPORTS, find_windows
+from worker.highlight.pose import file_identity, load_poses, poses_by_frame
+from worker.highlight.sam import Sam3, require_weights
+from worker.highlight.shots import analyze_shots
+from worker.highlight.signals import cue_series
+from worker.highlight.viz import render_shot_videos
+from worker.highlight.video import resolve_device
+from worker.highlight.badminton import add_arguments, run as run_badminton, validate_args as validate_badminton
+from worker.highlight.game_units import SportEvent, scoring_units
 
 
 def main(argv: list[str] | None = None) -> None:

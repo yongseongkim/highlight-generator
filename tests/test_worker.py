@@ -334,12 +334,12 @@ class WorkerTransferAndPipelineTests(unittest.TestCase):
             created_work_dirs.append(out_dir.parent)
             video_path = Path(cmd[3])
             stem = video_path.stem
-            if cmd[2] == "highlight.detect":
+            if cmd[2] == "worker.highlight.detect":
                 self.assertEqual(video_path.read_bytes(), fake_video)
                 (out_dir / f"{stem}_poses.npz").write_bytes(b"npz-cache-bytes")
                 (out_dir / f"{stem}_highlights.json").write_text(json.dumps({"windows": []}), encoding="utf-8")
                 (out_dir / f"{stem}_court.json").write_text(json.dumps({"polygon": VALID_COURT["polygon"]}), encoding="utf-8")
-            elif cmd[2] == "highlight.plays":
+            elif cmd[2] == "worker.highlight.plays":
                 clip_name = f"{stem}_play1_motion_candidate.mp4"
                 reel_name = f"{stem}_plays.mp4"
                 (out_dir / clip_name).write_bytes(b"clip1-mp4-bytes")
@@ -425,10 +425,10 @@ class WorkerTransferAndPipelineTests(unittest.TestCase):
             video_path = Path(cmd[3])
             seen_video_paths.append(video_path)
             stem = video_path.stem
-            if cmd[2] == "highlight.detect":
+            if cmd[2] == "worker.highlight.detect":
                 (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
                 (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
-            elif cmd[2] == "highlight.plays":
+            elif cmd[2] == "worker.highlight.plays":
                 (out_dir / "review.html").write_text("<html>no plays</html>", encoding="utf-8")
                 (out_dir / f"{stem}_plays.json").write_text(
                     json.dumps({"reel": None, "selected_units": []}),
@@ -515,11 +515,11 @@ class WorkerYoutubeTests(unittest.TestCase):
             out_dir = Path(cmd[cmd.index("--out-dir") + 1])
             video_path = Path(cmd[3])
             stem = video_path.stem
-            if cmd[2] == "highlight.detect":
+            if cmd[2] == "worker.highlight.detect":
                 self.assertEqual(video_path.name, "lp2hhnV7QXY.mp4")
                 (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
                 (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
-            elif cmd[2] == "highlight.plays":
+            elif cmd[2] == "worker.highlight.plays":
                 reel_name = f"{stem}_plays.mp4"
                 clip_name = f"{stem}_play1_motion_candidate.mp4"
                 (out_dir / reel_name).write_bytes(b"reel")
@@ -680,10 +680,10 @@ class WorkerDispatchAndRouterTests(unittest.TestCase):
         def fake_runner(cmd: list[str]) -> None:
             out_dir = Path(cmd[cmd.index("--out-dir") + 1])
             stem = Path(cmd[3]).stem
-            if cmd[2] == "highlight.detect":
+            if cmd[2] == "worker.highlight.detect":
                 (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
                 (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
-            elif cmd[2] == "highlight.plays":
+            elif cmd[2] == "worker.highlight.plays":
                 (out_dir / "review.html").write_text("<html>ok</html>", encoding="utf-8")
                 (out_dir / f"{stem}_plays.json").write_text(
                     json.dumps({"reel": None, "selected_units": []}),

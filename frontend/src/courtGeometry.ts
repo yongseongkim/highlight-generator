@@ -47,7 +47,7 @@ export function isStrictlyConvexQuad(points: Point2D[]): boolean {
 
 /**
  * Validate 4-corner court polygon and optional 2-point ground net segment.
- * Mirrors `src/highlight/court.py` and `worker/packaging.py` so users get
+ * Mirrors `worker/highlight/court.py` and `worker/packaging.py` so users get
  * immediate visual feedback before submitting GPU work.
  */
 export function validateCourtPoints(

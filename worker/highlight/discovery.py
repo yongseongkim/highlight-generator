@@ -10,17 +10,17 @@ import os
 from pathlib import Path
 import time
 
-from highlight.court import Court, load_net, load_polygon
-from highlight.court_geometry import load_calibration
-from highlight.discovery_candidates import candidate_union, cv_seeds, observations, sam_motion_seeds, select_candidates, validate_units
-from highlight.discovery_plan import context_crops, cv_peaks, refinement_probes, reservations, sampling_coverage, scout_probes, spread, uncertainty_probes
-from highlight.discovery_sam import SamExecutor, validate_detail
-from highlight.discovery_signals import scan_video, source_poses, video_metadata, pose_discovery_seeds
-from highlight.fusion_signals import PROFILES, PoseIndex
-from highlight.discovery_objects import ObjectScout
-from highlight.model_evidence import document, load_streams, unique_streams
-from highlight.model_mix import align_streams, annotate_units, coverage as model_coverage, motion_seeds as model_motion_seeds, observation_rows
-from highlight.patterns import _cut_review_clip, load_evidence
+from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.court_geometry import load_calibration
+from worker.highlight.discovery_candidates import candidate_union, cv_seeds, observations, sam_motion_seeds, select_candidates, validate_units
+from worker.highlight.discovery_plan import context_crops, cv_peaks, refinement_probes, reservations, sampling_coverage, scout_probes, spread, uncertainty_probes
+from worker.highlight.discovery_sam import SamExecutor, validate_detail
+from worker.highlight.discovery_signals import scan_video, source_poses, video_metadata, pose_discovery_seeds
+from worker.highlight.fusion_signals import PROFILES, PoseIndex
+from worker.highlight.discovery_objects import ObjectScout
+from worker.highlight.model_evidence import document, load_streams, unique_streams
+from worker.highlight.model_mix import align_streams, annotate_units, coverage as model_coverage, motion_seeds as model_motion_seeds, observation_rows
+from worker.highlight.patterns import _cut_review_clip, load_evidence
 
 
 def dump(path: Path, data) -> None:
@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Use a fresh output directory; share --sam-cache to reuse inference")
     started = time.perf_counter()
     if not args.plan_only and args.max_sam_calls:
-        from highlight.sam import require_weights
+        from worker.highlight.sam import require_weights
         require_weights(args.sam_model)
     try:
         meta = video_metadata(args.video)

@@ -1,0 +1,48 @@
+# Backend Agent Guide
+
+Keep this file concise and English. User-facing docs live in `backend/README.md`.
+
+## Commands
+
+- Install: `uv sync --directory backend` (add `--extra oci` for OCI Object Storage SDK).
+- Behavior tests (no Postgres server or network required):
+  `PYTHONPATH=. uv run --directory backend python -m unittest discover -s tests -v`
+- Local Postgres: `docker compose -f backend/docker-compose.yml up -d`
+- Local dev server: `PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --reload --port 8000`
+
+## Code map
+
+Standalone `uv` FastAPI + PostgreSQL (`psycopg` v3) service with zero PyTorch/CUDA/OpenCV dependencies.
+
+| Files under `backend/` | Responsibility |
+| --- | --- |
+| `app/config.py`, `app/models.py` | Env settings, `JobStatus`, `JobRecord`, `WorkerHeartbeatRecord`, `UserSession` |
+| `app/db/schema.sql`, `app/db/postgres.py`, `app/db/repository.py` | PostgreSQL DDL, `SKIP LOCKED` atomic claim + heartbeat store, in-memory test repo |
+| `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + allowlist), HMAC cookies, Bearer worker auth |
+| `app/preview.py` | `ffmpeg` single-frame preview extraction and `court.json` pre-validation |
+| `app/storage.py` | `LocalDiskStorage` and `OciParStorage` (short-lived single-object PAR URLs + temp cleanup) |
+| `app/publisher.py`, `scripts/auth_gdrive.py` | Safe tar extraction, `LocalFolderPublisher`, owner OAuth `drive.file` `GoogleDrivePublisher` |
+| `app/runner.py`, `app/main.py` | `PostgresWindowsDispatcher`, GCP Batch REST, Tencent TC3 signer, FastAPI app + `frontend/dist` static serving |
+| `docker-compose.yml`, `Dockerfile`, `.sops.yaml.example` | Local Postgres 16, single-container OCI build bundling `frontend/dist`, `sops` template |
+
+## Invariants
+
+- **Keep `backend/` GPU-free**: never add PyTorch, CUDA, Ultralytics, or OpenCV to
+  `backend/pyproject.toml`. Import only stdlib-only helpers from `worker.dispatch`,
+  `worker.packaging`, `worker.run_job`, `worker.youtube`, and `worker.poll_agent`.
+- **PostgreSQL queue safety**: `claim_next_queued_job` must use `FOR UPDATE SKIP LOCKED`
+  and clear `worker_env = NULL` in the same transaction so ephemeral PAR tokens are
+  never retained in the database. Never expose `worker_env` in `JobRecord.to_public_dict()`.
+- **Auth & private Drive ACLs**: enforce `email_verified == True` + `ALLOWED_EMAILS`
+  in `AUTH_MODE=google`, scope job visibility to requester unless `user.is_owner`, and
+  guard `/api/worker/*` with constant-time `Bearer WORKER_TOKEN` verification (reject
+  empty token). Publish to Drive via owner's OAuth 2.0 (`drive.file`, `Production`
+  consent) into a private per-match folder (owner keeps ownership) and call
+  `permissions.create(type="user", role="reader", sendNotificationEmail=False)` once
+  on the folder only when requester != owner. Never use a GCP Service Account or `rclone`.
+- **Pre-validation & cost guards**: validate `court.json` (convex 4-pt polygon >= 0.5%
+  area) before creating PARs or launching GPU work; enforce `MAX_CONCURRENT_JOBS` and
+  `MAX_DAILY_JOBS` (counting started jobs only, excluding drafts); block path traversal
+  and links in `safe_extract_tar`; delete OCI/local temporary files after publishing.
+- **Secrets via `sops`**: never commit plaintext `.env`, `age.key`, or credential JSONs.
+- **No VPC peering/VPN/NAT**: call GCP Batch and Tencent CVM over outbound HTTPS 443 only.

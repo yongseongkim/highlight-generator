@@ -12,9 +12,9 @@ import math
 
 import numpy as np
 
-from highlight.candidates import Window
-from highlight.court import Court
-from highlight.signals import torso_length
+from worker.highlight.candidates import Window
+from worker.highlight.court import Court
+from worker.highlight.signals import torso_length
 
 
 @dataclass

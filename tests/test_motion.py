@@ -5,12 +5,12 @@ import unittest
 
 import numpy as np
 
-from highlight.court import Court
-from highlight.game_units import SportEvent, rank_units
-from highlight.motion import expand_seeds, find_seeds, motion_samples
-from highlight.plays import main as plays_main
-from highlight.discovery_signals import pose_discovery_seeds
-from highlight.discovery_candidates import candidate_union
+from worker.highlight.court import Court
+from worker.highlight.game_units import SportEvent, rank_units
+from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
+from worker.highlight.plays import main as plays_main
+from worker.highlight.discovery_signals import pose_discovery_seeds
+from worker.highlight.discovery_candidates import candidate_union
 
 
 def pose_fixture(moving=True, scale=1):

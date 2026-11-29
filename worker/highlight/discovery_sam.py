@@ -12,7 +12,7 @@ import time
 import cv2
 import numpy as np
 
-from highlight.pose import file_identity
+from worker.highlight.pose import file_identity
 
 
 def digest(value) -> str:
@@ -92,7 +92,7 @@ class SamExecutor:
                     if self.detector is None:
                         started = time.perf_counter()
                         if self.factory is None:
-                            from highlight.sam import Sam3
+                            from worker.highlight.sam import Sam3
                             self.detector = Sam3(self.model, device=self.device)
                         else:
                             self.detector = self.factory()

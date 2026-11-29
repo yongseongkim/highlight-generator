@@ -7,10 +7,10 @@ import json
 import math
 from pathlib import Path
 
-from highlight.discovery_sam import digest
-from highlight.discovery_signals import video_metadata
-from highlight.fusion_signals import PROFILES
-from highlight.pose import file_identity
+from worker.highlight.discovery_sam import digest
+from worker.highlight.discovery_signals import video_metadata
+from worker.highlight.fusion_signals import PROFILES
+from worker.highlight.pose import file_identity
 
 KINDS = {"observed", "tracked", "interpolated", "predicted"}
 
