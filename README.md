@@ -86,7 +86,8 @@ SAM이 분석하지 않은 시점도 선수 움직임이 크면 후보가 될 �
 
 아래 구성은 본인과 지인이 웹페이지에서 영상을 올리고 하이라이트를 추출하기 위한 설계입니다.
 실행 대상은 홈 **Windows PC**(아웃바운드 폴링 워커), **GCP Batch Spot**(L4), **Tencent Cloud Spot**(T4), 또는 로컬 머신(Mac MPS·로컬 CUDA) 사이에서 유연하게 선택하거나 우선순위로 자동 폴백(`WorkerRouter`)할 수 있게 분리합니다.
-현재 **`worker/`([worker/README.md](worker/README.md))와 `backend/`([backend/README.md](backend/README.md))는 구현**했고, `frontend/`는 구현 예정입니다.
+현재 **`worker/`([worker/README.md](worker/README.md)) · `backend/`([backend/README.md](backend/README.md)) · `frontend/`([frontend/README.md](frontend/README.md))를 모두 구현**했습니다.
+실제 클라우드 운영 전에는 OCI 버킷 CORS·GCP L4 쿼터·OAuth 동의 화면 프로덕션 전환·`sops` 시크릿 구성을 연결해야 합니다.
 
 ```mermaid
 flowchart TB

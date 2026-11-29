@@ -1,0 +1,121 @@
+import type {
+  CreateJobPayload,
+  CreateJobResponse,
+  JobRecord,
+  MeResponse,
+  StartJobPayload,
+  WorkersResponse,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(path, {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!resp.ok) {
+    let message = `요청 실패 (HTTP ${resp.status})`;
+    try {
+      const body = (await resp.json()) as { detail?: string };
+      if (body.detail) message = body.detail;
+    } catch {
+      // ignore JSON parse failure on non-JSON error responses
+    }
+    throw new ApiError(resp.status, message);
+  }
+  return (await resp.json()) as T;
+}
+
+export function fetchMe(): Promise<MeResponse> {
+  return requestJson<MeResponse>("/api/me");
+}
+
+export function logout(): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>("/auth/logout", { method: "POST" });
+}
+
+export function fetchWorkers(): Promise<WorkersResponse> {
+  return requestJson<WorkersResponse>("/api/workers");
+}
+
+export async function fetchJobs(limit = 50): Promise<JobRecord[]> {
+  const data = await requestJson<{ jobs: JobRecord[] }>(`/api/jobs?limit=${limit}`);
+  return data.jobs;
+}
+
+export function createJob(payload: CreateJobPayload): Promise<CreateJobResponse> {
+  return requestJson<CreateJobResponse>("/api/jobs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function markJobUploaded(
+  jobId: string,
+): Promise<{ job: JobRecord; preview_url: string }> {
+  return requestJson<{ job: JobRecord; preview_url: string }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/uploaded`,
+    { method: "POST" },
+  );
+}
+
+export async function startJob(jobId: string, payload: StartJobPayload): Promise<JobRecord> {
+  const data = await requestJson<{ job: JobRecord }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/start`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.job;
+}
+
+/**
+ * Stream a video file via HTTP PUT directly to either an OCI Object Storage PAR URL
+ * or the local backend `/api/jobs/{id}/upload` endpoint, reporting live percentage progress.
+ */
+export function uploadVideoWithProgress(
+  uploadUrl: string,
+  file: File,
+  onProgress: (percent: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", uploadUrl, true);
+    const sameOrigin =
+      uploadUrl.startsWith("/") || uploadUrl.startsWith(window.location.origin);
+    xhr.withCredentials = sameOrigin;
+    xhr.setRequestHeader("Content-Type", file.type || "video/mp4");
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100);
+        resolve();
+      } else {
+        reject(new ApiError(xhr.status, `영상 업로드 실패 (HTTP ${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => {
+      reject(new ApiError(0, "업로드 중 네트워크 오류가 발생했습니다. OCI 버킷 CORS 또는 연결을 확인해 주세요."));
+    };
+    xhr.send(file);
+  });
+}

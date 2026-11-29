@@ -568,6 +568,31 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 s3 = client.post(f"/api/jobs/{j3}/start", json={"court": VALID_COURT})
                 self.assertEqual(s3.status_code, 429)
 
+    def test_backend_serves_static_frontend_dist_same_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            (dist / "assets").mkdir(parents=True)
+            (dist / "index.html").write_text("<!doctype html><div id='root'></div>", encoding="utf-8")
+            (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+            settings = Settings.from_env({
+                "AUTH_MODE": "local",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "FRONTEND_DIST_DIR": str(dist),
+            })
+            repo = InMemoryJobRepository()
+            app = create_app(settings=settings, repo=repo)
+            with TestClient(app) as client:
+                idx = client.get("/")
+                self.assertEqual(idx.status_code, 200)
+                self.assertIn("id='root'", idx.text)
+                asset = client.get("/assets/app.js")
+                self.assertEqual(asset.status_code, 200)
+                self.assertIn("console.log('ok')", asset.text)
+
 
 if __name__ == "__main__":
     unittest.main()
