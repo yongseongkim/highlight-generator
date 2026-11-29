@@ -1,10 +1,22 @@
 # syntax=docker/dockerfile:1.7
 
+ARG NODE_IMAGE=node:22-alpine
 ARG PYTHON_IMAGE=python:3.11-slim
 ARG UV_VERSION=0.11
 
+# Stage 1: build static frontend/dist (no separate Node/SSR frontend pod).
+FROM ${NODE_IMAGE} AS frontend-builder
+
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
+COPY frontend/src ./src
+RUN npm run build
+
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
 
+# Stage 2: lean FastAPI + PostgreSQL runtime serving API and Same-Origin static dist.
 FROM ${PYTHON_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -29,9 +41,10 @@ RUN uv sync --directory /app/backend --no-dev --extra oci
 COPY worker /app/worker
 COPY backend/app /app/backend/app
 COPY backend/scripts /app/backend/scripts
+COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
 RUN useradd --create-home --shell /usr/sbin/nologin appuser \
-    && mkdir -p /app/backend/data /app/frontend/dist \
+    && mkdir -p /app/backend/data \
     && chown -R appuser:appuser /app/backend/data
 
 USER appuser

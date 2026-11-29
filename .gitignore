@@ -27,3 +27,8 @@ backend/data/
 age.key
 *service-account*.json
 *gdrive-token*.json
+
+# frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo

@@ -74,10 +74,12 @@ measures cached extraction (`--motion-seeds` for contexts). `monitor_mac.py` and
 
 ## Planned web & Spot GPU overview
 
-Status: `worker/` is implemented (`worker/run_job.py`, `worker/youtube.py`,
-`worker/par_io.py`, `worker/packaging.py`, `worker/dispatch.py`,
-`worker/poll_agent.py`, `worker/Dockerfile`, `tests/test_worker.py`); `backend/`
-and `frontend/` are planned (not yet implemented). Support flexible worker target
+Status: `worker/` (`worker/run_job.py`, `worker/youtube.py`, `worker/par_io.py`,
+`worker/packaging.py`, `worker/dispatch.py`, `worker/poll_agent.py`,
+`worker/Dockerfile`, `tests/test_worker.py`), `backend/` (`backend/app/`,
+`backend/docker-compose.yml`, `backend/Dockerfile`,
+`backend/tests/test_backend.py`), and `frontend/` (`frontend/src/`,
+`frontend/vite.config.ts`) are implemented. Support flexible worker target
 selection across home Windows PC (`windows` via outbound HTTPS pull agent),
 GCP Batch Spot (`gcp`, L4), Tencent Cloud Spot (`tencent`, T4), and local machine
 (`local`, Mac MPS / local CUDA), with `auto` fallback routing. Keep
@@ -100,9 +102,13 @@ Layout (all Python projects managed with `uv`):
   `FOR UPDATE SKIP LOCKED`) service (no PyTorch/CUDA deps), pluggable
   `local`/`oci` storage, `WorkerRouter` target selection
   (`windows`/`gcp`/`tencent`/`local`/`auto`), `local`/`gdrive` publisher,
-  `backend/docker-compose.yml` for local PostgreSQL, and `sops`-managed secrets.
-- `frontend/` (planned): Vite + React + TypeScript static build (`dist/`) served
-  directly by `backend/` or reverse proxy — no separate SSR/Node frontend pod.
+  `backend/docker-compose.yml` for local PostgreSQL, multi-stage `Dockerfile`
+  bundling `frontend/dist`, and `sops`-managed secrets.
+- `frontend/` (implemented): Vite + React + TypeScript static build (`dist/`)
+  served Same-Origin by `backend/` or reverse proxy — no separate SSR/Node
+  frontend pod. Includes Google login gate, upload/YouTube wizard, interactive
+  4-corner court + net ground Canvas with live convexity/area validation, live
+  Windows PC worker status, and job/result links.
 
 ```text
 Browser (Google login + direct upload + 4-pt court Canvas)
