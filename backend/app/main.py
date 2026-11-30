@@ -52,7 +52,7 @@ class CreateJobRequest(BaseModel):
     video_name: str = Field(default="input.mp4", min_length=1, max_length=200)
     youtube_url: str | None = None
     sport: str = Field(default="badminton", pattern="^badminton$")
-    detail_backend: str = Field(default="sam3", pattern="^(sam3|none)$")
+    detail_backend: str = Field(default="yoloe", pattern="^(yoloe|sam3|none)$")
     target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
 
 
@@ -500,6 +500,15 @@ def create_app(
             video_name=job.video_name,
             sport=job.sport,
             detail_backend=job.detail_backend,
+            shuttle_model=cfg.worker_shuttle_model or None,
+            enable_audio=cfg.worker_enable_audio,
+            pose_batch_size=cfg.worker_pose_batch_size,
+            pose_tensorrt=cfg.worker_pose_tensorrt,
+            video_encoder=cfg.worker_video_encoder,
+            vlm_api_url=cfg.vlm_api_url or None,
+            vlm_model=cfg.vlm_model or None,
+            vlm_api_key=cfg.vlm_api_key or None,
+            vlm_top_k=cfg.vlm_top_k,
             max_highlights=body.max_highlights,
             highlight_budget=body.highlight_budget,
             motion_before=body.motion_before,

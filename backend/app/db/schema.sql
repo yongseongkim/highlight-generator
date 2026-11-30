@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     source_youtube_url TEXT,
     video_name TEXT NOT NULL,
     sport TEXT NOT NULL DEFAULT 'badminton',
-    detail_backend TEXT NOT NULL DEFAULT 'sam3',
+    detail_backend TEXT NOT NULL DEFAULT 'yoloe',
     requested_target TEXT NOT NULL DEFAULT 'auto',
     assigned_target TEXT,
     assigned_worker_id TEXT,

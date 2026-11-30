@@ -1,7 +1,9 @@
 """Select full rallies or scoring plays from sport-event observations.
 
 Boundary observations come from a detector or annotation file. Motion seeds offer
-bounded context proposals without requiring complete event/rally detection.
+bounded context proposals without requiring complete event/rally detection, and
+can be enriched with TrackNetV3 shuttle trajectories, CPU audio DSP events, and
+optional OpenAI-compatible Vision API reranking.
 """
 
 from __future__ import annotations
@@ -11,16 +13,27 @@ from dataclasses import asdict
 import html
 import json
 import math
+import os
 from pathlib import Path
 import time
 
 from worker.highlight.activity import activity_events, court_activity
+from worker.highlight.audio import analyze_video_audio, load_audio_evidence
 from worker.highlight.court import Court, load_net, load_polygon
-from worker.highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
+from worker.highlight.game_units import (
+    SportEvent,
+    badminton_units,
+    refine_motion_units_with_shuttle,
+    score_units,
+    scoring_units,
+    select_units,
+)
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
 from worker.highlight.patterns import _cut_review_clip, _reel, load_evidence
 from worker.highlight.pose import file_identity, load_poses
+from worker.highlight.shuttle import load_shuttle_evidence
+from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
 
 
 def read_events(path: Path, video: Path, sport: str) -> list[SportEvent]:
@@ -49,10 +62,32 @@ def write_review(path: Path, report: dict) -> None:
         seeds = [event for event in unit["events"] if event["kind"] == "motion_peak"]
         seed_note = ('<p>Motion peaks: ' + ', '.join(f'{event["time_s"]:.2f}s (energy {event["data"]["energy"]:.2f})' for event in seeds)
                      + '. Movement intensity is a ranking signal, not a confidence probability.</p>') if seeds else ""
+        feats = unit["features"]
+        extras = []
+        if feats.get("shuttle_hit_count") or feats.get("shuttle_net_crossings"):
+            extras.append(
+                f'Shuttle (TrackNetV3): {feats.get("shuttle_hit_count", 0)} hit(s), '
+                f'{feats.get("shuttle_net_crossings", 0)} net crossing(s), '
+                f'{feats.get("shuttle_smash_count", 0)} smash candidate(s).'
+            )
+        if feats.get("audio_hit_count") or feats.get("audio_post_cheer_z", 0) > 0:
+            extras.append(
+                f'Audio: {feats.get("audio_hit_count", 0)} hit peak(s), '
+                f'{feats.get("audio_smash_count", 0)} smash audio peak(s), '
+                f'post-rally cheer z={feats.get("audio_post_cheer_z", 0.0):.2f}.'
+            )
+        vlm = feats.get("vlm_review")
+        if isinstance(vlm, dict):
+            extras.append(
+                f'VLM ({esc(str(vlm.get("decision", "")))}, {float(vlm.get("interest_score", 0)):.1f}/10): '
+                f'{esc(str(vlm.get("reason", "")))}'
+            )
+        extra_html = "".join(f"<p>{line}</p>" for line in extras)
         cards.append(f'<article><h2>{i}. {esc(unit["unit_type"])} · {unit["play_start_s"]:.2f}–{unit["play_end_s"]:.2f}s</h2>'
                      f'{media}<p>Boundary status: {esc(unit["boundary_status"])}. '
                      f'Start: {esc(unit["start_reason"])}. End: {esc(unit["end_reason"])}.</p>'
-                     f'<p>Interest score: {unit["ranking_score"]:.3f}; action pattern matches: {unit["features"]["action_match_count"]}.</p>{seed_note}</article>')
+                     f'<p>Interest score: {unit["ranking_score"]:.3f}; action pattern matches: {feats["action_match_count"]}.</p>'
+                     f'{seed_note}{extra_html}</article>')
     note = ("Strong motion peaks anchor these bounded context proposals. Local lulls and search limits are editorial cuts, not verified rally boundaries or scores."
             if report["mode"] == "motion_seed_expansion" else
             "Pose activity alone cannot establish service or ground contact. These are activity-boundary proposals."
@@ -73,7 +108,10 @@ def main(argv: list[str] | None = None) -> None:
     boundary.add_argument("--estimate-from-poses", action="store_true", help="diagnostic activity proposals; not detected serves/landings")
     boundary.add_argument("--motion-seeds", action="store_true", help="expand dramatic motion peaks into bounded context candidates")
     parser.add_argument("--poses", type=Path, help="optional cached poses for activity or within-unit interest ranking")
-    parser.add_argument("--sam-evidence", type=Path, help="reuse saved badminton SAM evidence for within-unit ranking")
+    parser.add_argument("--sam-evidence", type=Path, help="reuse saved badminton detail evidence (YOLOE or SAM 3) for within-unit ranking")
+    parser.add_argument("--shuttle-evidence", type=Path, help="reuse saved TrackNetV3 shuttle JSON for rally refinement and ranking")
+    parser.add_argument("--audio-evidence", type=Path, help="reuse saved audio DSP event JSON (otherwise computed on CPU unless --no-audio)")
+    parser.add_argument("--no-audio", action="store_true", help="skip automatic CPU audio hit/cheer DSP analysis")
     parser.add_argument("--court", type=Path, help="required whenever poses contribute")
     parser.add_argument("--court-id", default="main", help="ignore observations assigned to other courts")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/plays"))
@@ -84,6 +122,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--motion-before", type=float, default=12, help="maximum motion context before a peak, seconds")
     parser.add_argument("--motion-after", type=float, default=8, help="maximum motion context after a peak, seconds")
     parser.add_argument("--seed-percentile", type=float, default=95, help="video-relative motion gate in [50, 100)")
+    parser.add_argument("--vlm-api-url", help="optional OpenAI-compatible Vision API URL (e.g. Gemini/OpenAI/local Qwen3-VL)")
+    parser.add_argument("--vlm-model", help="VLM model ID for candidate reranking")
+    parser.add_argument("--vlm-api-key", help="optional API key (prefer VLM_API_KEY env var over CLI arg)")
+    parser.add_argument("--vlm-top-k", type=int, default=12, help="max top candidates sent to VLM reranker (default: 12)")
+    parser.add_argument("--vlm-keyframes", type=int, default=4, help="keyframes per candidate sent to VLM (default: 4)")
+    parser.add_argument("--vlm-weight", type=float, default=0.5, help="blend weight for VLM score in [0, 1] (default: 0.5)")
+    parser.add_argument(
+        "--video-encoder",
+        choices=["libx264", "h264_nvenc", "h264_videotoolbox"],
+        default="libx264",
+        help="FFmpeg H.264 encoder for review clips (default: libx264)",
+    )
     parser.add_argument("--no-clips", action="store_true")
     parser.add_argument("--reel", action="store_true")
     args = parser.parse_args(argv)
@@ -105,6 +155,23 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--poses requires --court so other courts cannot contribute")
     if args.sam_evidence and (args.sport != "badminton" or args.poses is None):
         parser.error("--sam-evidence requires badminton and --poses")
+    if bool(args.vlm_api_url) != bool(args.vlm_model):
+        parser.error("Provide both --vlm-api-url and --vlm-model together to enable VLM reranking")
+
+    vlm_config: VlmConfig | None = None
+    if args.vlm_api_url and args.vlm_model:
+        try:
+            vlm_config = VlmConfig(
+                api_url=args.vlm_api_url,
+                model=args.vlm_model,
+                api_key=args.vlm_api_key or os.environ.get("VLM_API_KEY") or None,
+                top_k=args.vlm_top_k,
+                keyframes_per_candidate=args.vlm_keyframes,
+                vlm_weight=args.vlm_weight,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
     started = time.perf_counter()
     timings = {"yolo_calls": 0, "sam_calls": 0}
     poses = meta = court = None
@@ -129,6 +196,26 @@ def main(argv: list[str] | None = None) -> None:
             duration = capture.get(cv2.CAP_PROP_FRAME_COUNT) / capture.get(cv2.CAP_PROP_FPS)
         finally:
             capture.release()
+
+    shuttle_analysis = None
+    if args.shuttle_evidence is not None:
+        try:
+            shuttle_analysis = load_shuttle_evidence(args.shuttle_evidence, args.video)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            parser.error(str(exc))
+
+    audio_analysis = None
+    audio_saved_name = None
+    t_audio = time.perf_counter()
+    if args.audio_evidence is not None:
+        try:
+            audio_analysis = load_audio_evidence(args.audio_evidence, args.video)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            parser.error(str(exc))
+    elif not args.no_audio:
+        audio_analysis = analyze_video_audio(args.video)
+    timings["audio_stage_s"] = time.perf_counter() - t_audio
+
     samples = []
     diagnostics = {}
     t0 = time.perf_counter()
@@ -137,6 +224,9 @@ def main(argv: list[str] | None = None) -> None:
         events, threshold = find_seeds(samples, args.court_id, args.seed_percentile)
         units = expand_seeds(samples, events, duration, args.sport, args.court_id,
                              before_s=args.motion_before, after_s=args.motion_after)
+        if shuttle_analysis is not None and args.sport == "badminton":
+            units = refine_motion_units_with_shuttle(units, shuttle_analysis, duration, court_id=args.court_id)
+            diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", []))
         diagnostics.update(seed_threshold=threshold, seed_count=len(events), context_candidates=len(units))
         mode = "motion_seed_expansion"
     elif args.estimate_from_poses:
@@ -156,8 +246,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         units = scoring_units(events, args.sport, duration, args.court_id)
     timings["unit_detection_s"] = time.perf_counter() - t0
-    # Pose patterns are auxiliary ranking features; they cannot create/shorten an
-    # event-defined rally or generate a basketball/football goal.
+    # Pose patterns, shuttle physics, and audio peaks are auxiliary ranking signals;
+    # they cannot verify an official boundary or manufacture a basketball/football goal.
     t0 = time.perf_counter()
     actions = []
     details = []
@@ -173,16 +263,40 @@ def main(argv: list[str] | None = None) -> None:
         actions = highlight_candidates(matches)
         for action in actions:
             action.sam = sam_support(action, poses, details, court)
-    selected = rank_units(units, actions, args.max_highlights, args.highlight_budget, args.verified_only)
+
+    score_units(units, actions, shuttle_analysis=shuttle_analysis, audio_analysis=audio_analysis)
+
+    vlm_report = None
+    candidates_for_selection = units
+    if vlm_config is not None and units:
+        t_vlm = time.perf_counter()
+        candidates_for_selection, vlm_report = rerank_candidates_with_vlm(args.video, units, vlm_config)
+        timings["vlm_rerank_s"] = time.perf_counter() - t_vlm
+    selected = select_units(
+        candidates_for_selection,
+        max_highlights=args.max_highlights,
+        budget_s=args.highlight_budget,
+        verified_only=args.verified_only,
+    )
     timings["interest_ranking_s"] = time.perf_counter() - t0
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if audio_analysis is not None and args.audio_evidence is None:
+        audio_out = args.out_dir / f"{args.video.stem}_audio.json"
+        audio_out.write_text(json.dumps(audio_analysis, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        audio_saved_name = audio_out.name
+    vlm_saved_name = None
+    if vlm_report is not None:
+        vlm_out = args.out_dir / "vlm_review.json"
+        vlm_out.write_text(json.dumps(vlm_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        vlm_saved_name = vlm_out.name
+
     t0 = time.perf_counter()
     clips, windows = [], []
     for i, unit in enumerate(selected, 1):
         window = {**asdict(unit), "boundary_status": unit.boundary_status}
         if not args.no_clips:
             clip = args.out_dir / f"{args.video.stem}_play{i}_{unit.unit_type}.mp4"
-            _cut_review_clip(args.video, unit.start_s, unit.end_s, clip)
+            _cut_review_clip(args.video, unit.start_s, unit.end_s, clip, video_encoder=args.video_encoder)
             window["clip"] = clip.name
             clips.append(clip)
         windows.append(window)
@@ -191,31 +305,53 @@ def main(argv: list[str] | None = None) -> None:
         _reel(clips, reel)
     timings["export_s"] = time.perf_counter() - t0
     timings["total_before_json_s"] = time.perf_counter() - started
-    report = {"video": str(args.video.resolve()), "sport": args.sport, "mode": mode,
-              "court_id": args.court_id, "duration_s": duration, "court": asdict(court) if court else None,
-              "events_source": str(args.events.resolve()) if args.events else None,
-              "poses_source": str(args.poses.resolve()) if args.poses else None,
-              "sam_evidence": str(args.sam_evidence.resolve()) if args.sam_evidence else None,
-              "sam_evidence_frames_reused": len(details),
-              "timing": timings, "events": [asdict(e) for e in events], "activity_samples": samples,
-              "diagnostics": diagnostics,
-              "units": [{**asdict(u), "boundary_status": u.boundary_status} for u in units],
-              "selected_units": windows, "reel": reel.name if args.reel and clips else None,
-              "settings": {"max_highlights": args.max_highlights, "highlight_budget_s": args.highlight_budget,
-                           "verified_only": args.verified_only, "idle_seconds": args.idle_seconds},
-              "limitations": ["This command consumes boundary observations; it does not train or run a serve, landing, or football-goal detector.",
-                              "Pose-only pauses do not establish the shuttle landing or a complete rally.",
-                              "Event verification and interest ranking are independent."]}
-    report["settings"].update(motion_before_s=args.motion_before, motion_after_s=args.motion_after,
-                              seed_percentile=args.seed_percentile)
-    if args.motion_seeds:
-        report["limitations"].append("Motion seeds may miss quiet skillful play and include ordinary movement; their selection accuracy is not yet validated.")
-    path = args.out_dir / f"{args.video.stem}_plays.json"
-    path.write_text(json.dumps(report, indent=2, allow_nan=False))
+    report = {
+        "video": str(args.video.resolve()),
+        "sport": args.sport,
+        "mode": mode,
+        "court_id": args.court_id,
+        "duration_s": duration,
+        "court": asdict(court) if court else None,
+        "events_source": str(args.events.resolve()) if args.events else None,
+        "poses_source": str(args.poses.resolve()) if args.poses else None,
+        "sam_evidence": str(args.sam_evidence.resolve()) if args.sam_evidence else None,
+        "sam_evidence_frames_reused": len(details),
+        "shuttle_evidence": str(args.shuttle_evidence.resolve()) if args.shuttle_evidence else None,
+        "shuttle_summary": shuttle_analysis.get("summary") if shuttle_analysis else None,
+        "audio_evidence": str(args.audio_evidence.resolve()) if args.audio_evidence else audio_saved_name,
+        "audio_summary": audio_analysis.get("summary") if audio_analysis else None,
+        "vlm_review": vlm_saved_name,
+        "vlm_summary": (
+            {
+                "model": vlm_report["model"],
+                "reviewed_count": vlm_report["reviewed_count"],
+                "accepted_count": vlm_report["accepted_count"],
+                "rejected_count": vlm_report["rejected_count"],
+            }
+            if vlm_report
+            else None
+        ),
+        "video_encoder": args.video_encoder,
+        "timing": timings,
+        "events": [asdict(e) for e in events],
+        "activity_samples": samples,
+        "diagnostics": diagnostics,
+        "units": [{**asdict(u), "boundary_status": u.boundary_status} for u in units],
+        "selected_units": windows,
+        "reel": reel.name if args.reel and clips else None,
+        "note": (
+            "Motion seed cuts are bounded context proposals around strong motion peaks; local lulls or search limits do not verify rally boundaries."
+            if mode == "motion_seed_expansion" else
+            "Pose activity estimates do not verify serves or shuttle landings."
+            if mode == "pose_activity_estimates" else
+            "Whole-unit selection never cuts a rally to fit a budget; verification is separate from ranking."
+        ),
+    }
+    json_path = args.out_dir / f"{args.video.stem}_plays.json"
+    json_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     write_review(args.out_dir / "review.html", report)
-    print(f"{args.sport}: {len(units)} unit(s), {len(windows)} selected; "
-          f"{sum(u.boundary_status == 'verified' for u in units)} with verified boundaries; {timings['total_before_json_s']:.2f}s", flush=True)
-    print(f"saved {path}", flush=True)
+    print(f"units    {len(selected)} selected / {len(units)} total ({sum(u.end_s - u.start_s for u in selected):.1f}s)")
+    print(f"saved    {json_path}")
 
 
 if __name__ == "__main__":

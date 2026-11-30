@@ -36,7 +36,16 @@ class WorkerJobSpec:
     output_dir: Path | None = None
     video_name: str = "input.mp4"
     sport: str = "badminton"
-    detail_backend: str = "sam3"
+    detail_backend: str = "yoloe"
+    shuttle_model: str | None = None
+    enable_audio: bool = True
+    pose_batch_size: int = 0
+    pose_tensorrt: bool = False
+    video_encoder: str = "libx264"
+    vlm_api_url: str | None = None
+    vlm_model: str | None = None
+    vlm_api_key: str | None = None
+    vlm_top_k: int = 12
     max_highlights: int = 5
     highlight_budget: float = 120.0
     motion_before: float = 12.0
@@ -67,8 +76,12 @@ class WorkerJobSpec:
             validate_youtube_url(self.youtube_url)
         if self.sport != "badminton":
             raise ValueError(f"Unsupported sport for worker dispatch: {self.sport!r}")
-        if self.detail_backend not in {"sam3", "none"}:
+        if self.detail_backend not in {"yoloe", "sam3", "none"}:
             raise ValueError(f"Unsupported detail_backend: {self.detail_backend!r}")
+        if self.video_encoder not in {"libx264", "h264_nvenc", "h264_videotoolbox"}:
+            raise ValueError(f"Unsupported video_encoder: {self.video_encoder!r}")
+        if bool(self.vlm_api_url) != bool(self.vlm_model):
+            raise ValueError("Specify both vlm_api_url and vlm_model together")
 
     def to_worker_env(self, *, target: str, device: str = "cuda:0") -> dict[str, str]:
         """Serialize the job into the exact env vars consumed by `python -m worker.run_job`."""
@@ -94,7 +107,21 @@ class WorkerJobSpec:
             "POSE_FPS": str(self.pose_fps),
             "INPUT_WIDTH": str(self.input_width),
             "YTDLP_FORMAT": self.ytdlp_format,
+            "ENABLE_AUDIO": "true" if self.enable_audio else "false",
+            "VIDEO_ENCODER": self.video_encoder,
         }
+        if self.shuttle_model:
+            env["SHUTTLE_MODEL"] = self.shuttle_model
+        if self.pose_batch_size > 0:
+            env["POSE_BATCH_SIZE"] = str(self.pose_batch_size)
+        if self.pose_tensorrt:
+            env["POSE_TENSORRT"] = "true"
+        if self.vlm_api_url and self.vlm_model:
+            env["VLM_API_URL"] = self.vlm_api_url
+            env["VLM_MODEL"] = self.vlm_model
+            env["VLM_TOP_K"] = str(self.vlm_top_k)
+            if self.vlm_api_key:
+                env["VLM_API_KEY"] = self.vlm_api_key
         if self.input_par_url:
             env["INPUT_PAR_URL"] = self.input_par_url
         if self.youtube_url:
@@ -212,7 +239,17 @@ class LocalWorkerDispatcher:
             video_name=sanitize_video_name(spec.video_name),
             detail_backend=spec.detail_backend,
             pose_model=models_dir / "yolo11s-pose.pt",
+            yoloe_model=models_dir / "yoloe-11s-seg.pt",
             sam_model=models_dir / "sam3.pt",
+            shuttle_model=Path(spec.shuttle_model) if spec.shuttle_model else None,
+            enable_audio=spec.enable_audio,
+            pose_batch_size=spec.pose_batch_size,
+            pose_tensorrt=spec.pose_tensorrt,
+            video_encoder=spec.video_encoder,
+            vlm_api_url=spec.vlm_api_url,
+            vlm_model=spec.vlm_model,
+            vlm_api_key=spec.vlm_api_key,
+            vlm_top_k=spec.vlm_top_k,
             input_par_url=spec.input_par_url,
             youtube_url=spec.youtube_url,
             result_par_url=spec.result_par_url,

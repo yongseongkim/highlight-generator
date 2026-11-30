@@ -231,6 +231,7 @@ class WorkerUnitTests(unittest.TestCase):
                     "--court-file", str(court_file),
                     "--output-tar", str(root / "result.tar"),
                     "--pose-model", str(pose_pt),
+                    "--detail-backend", "sam3",
                     "--sam-model", str(sam_pt),
                     "--device", "cuda:0",
                 ],
@@ -361,6 +362,7 @@ class WorkerTransferAndPipelineTests(unittest.TestCase):
             models = Path(tmp) / "models"
             models.mkdir()
             (models / "yolo11s-pose.pt").write_bytes(b"pose")
+            (models / "yoloe-11s-seg.pt").write_bytes(b"yoloe")
             (models / "sam3.pt").write_bytes(b"sam3")
 
             court_b64 = base64.b64encode(json.dumps(VALID_COURT).encode("utf-8")).decode("ascii")

@@ -169,25 +169,157 @@ def scoring_units(events: list[SportEvent], sport: str, duration_s: float, court
     return units
 
 
-def rank_units(units: list[GameUnit], actions: list, max_highlights: int = 5, budget_s: float = 120,
-               verified_only: bool = False) -> list[GameUnit]:
-    """Rank entire units; a duration budget never cuts a rally in half."""
-    if max_highlights < 0 or not math.isfinite(budget_s) or budget_s < 0:
-        raise ValueError("Selection budgets must be finite and nonnegative")
+def refine_motion_units_with_shuttle(
+    units: list[GameUnit],
+    shuttle_analysis: dict | None,
+    duration_s: float,
+    *,
+    court_id: str = "main",
+    pre_s: float = 1.0,
+    post_s: float = 1.2,
+    max_clip_s: float = 30.0,
+) -> list[GameUnit]:
+    """Refine motion-seed bounds using TrackNetV3 shuttle rallies and add missed shuttle rallies.
+
+    Boundary verification remains strictly False (`boundary_status="estimated"`);
+    TrackNetV3 observations never claim official serve/ground-contact verification.
+    """
+    if not shuttle_analysis or not shuttle_analysis.get("rallies"):
+        return list(units)
+    rallies = sorted(shuttle_analysis["rallies"], key=lambda r: float(r["start_s"]))
+    refined: list[GameUnit] = []
+    used_rally_indices: set[int] = set()
+
+    for unit in units:
+        overlapping = [
+            (idx, r)
+            for idx, r in enumerate(rallies)
+            if float(r["end_s"]) >= unit.play_start_s and float(r["start_s"]) <= unit.play_end_s
+        ]
+        if not overlapping:
+            refined.append(unit)
+            continue
+        for idx, _ in overlapping:
+            used_rally_indices.add(idx)
+        r_start = min(float(r["start_s"]) for _, r in overlapping)
+        r_end = max(float(r["end_s"]) for _, r in overlapping)
+        if (r_end - r_start) <= max_clip_s:
+            new_play_start = max(0.0, r_start)
+            new_play_end = min(duration_s, r_end) if duration_s > 0 else r_end
+            unit.play_start_s = new_play_start
+            unit.play_end_s = new_play_end
+            unit.start_s = max(0.0, new_play_start - pre_s)
+            unit.end_s = min(duration_s, new_play_end + post_s) if duration_s > 0 else new_play_end + post_s
+            unit.start_reason = "shuttle_rally_refined"
+            unit.end_reason = "shuttle_rally_refined"
+            unit.start_verified = False
+            unit.end_verified = False
+            unit.features["shuttle_refined_boundary"] = True
+        refined.append(unit)
+
+    # Add strong TrackNetV3 rallies missed by pose motion (e.g. compact net/hairpin exchanges).
+    for idx, rally in enumerate(rallies):
+        if idx in used_rally_indices:
+            continue
+        if int(rally.get("hit_count", 0)) < 2 and int(rally.get("net_crossings", 0)) < 2:
+            continue
+        r_start = max(0.0, float(rally["start_s"]))
+        r_end = min(duration_s, float(rally["end_s"])) if duration_s > 0 else float(rally["end_s"])
+        if r_end <= r_start or (r_end - r_start) > max_clip_s:
+            continue
+        refined.append(
+            GameUnit(
+                sport="badminton",
+                unit_type="rally_candidate",
+                play_start_s=r_start,
+                play_end_s=r_end,
+                start_s=max(0.0, r_start - pre_s),
+                end_s=min(duration_s, r_end + post_s) if duration_s > 0 else r_end + post_s,
+                start_reason="tracknetv3_flight_start",
+                end_reason="tracknetv3_flight_end",
+                start_verified=False,
+                end_verified=False,
+                court_id=court_id,
+                events=[
+                    SportEvent(r_start, "shuttle_in_flight", court_id, source="tracknetv3", verified=False),
+                    SportEvent(r_end, "shuttle_missing", court_id, source="tracknetv3", verified=False),
+                ],
+                features={"shuttle_only_candidate": True},
+            )
+        )
+
+    # Keep padded clip intervals disjoint so clips/reels never duplicate frames.
+    refined.sort(key=lambda u: (u.play_start_s, u.play_end_s))
+    for prev_u, next_u in zip(refined, refined[1:]):
+        if prev_u.end_s > next_u.start_s:
+            mid = 0.5 * (prev_u.play_end_s + next_u.play_start_s)
+            prev_u.end_s = max(prev_u.play_end_s, min(prev_u.end_s, mid))
+            next_u.start_s = min(next_u.play_start_s, max(next_u.start_s, prev_u.end_s))
+    return refined
+
+
+def score_units(
+    units: list[GameUnit],
+    actions: list,
+    *,
+    shuttle_analysis: dict | None = None,
+    audio_analysis: dict | None = None,
+) -> list[GameUnit]:
+    """Compute multi-signal interest scores for all candidate units without trimming to budget."""
+    shuttle_fn = None
+    audio_fn = None
+    if shuttle_analysis:
+        from worker.highlight.shuttle import shuttle_features_for_interval
+        shuttle_fn = shuttle_features_for_interval
+    if audio_analysis and audio_analysis.get("has_audio"):
+        from worker.highlight.audio import audio_features_for_interval
+        audio_fn = audio_features_for_interval
+
     for unit in units:
         inside = [a for a in actions if unit.play_start_s <= a.time_s <= unit.play_end_s]
         duration = unit.play_end_s - unit.play_start_s
-        unit.features.update(action_match_count=len(inside), action_types=sorted({a.pattern for a in inside}),
-                             sam_supported_action_count=sum(bool(a.sam.get("ranking_bonus", 0)) for a in inside),
-                             play_duration_s=duration,
-                             peak_action_score=max((a.ranking_score for a in inside), default=0))
+        unit.features.update(
+            action_match_count=len(inside),
+            action_types=sorted({a.pattern for a in inside}),
+            sam_supported_action_count=sum(bool(a.sam.get("ranking_bonus", 0)) for a in inside),
+            play_duration_s=duration,
+            peak_action_score=max((a.ranking_score for a in inside), default=0),
+        )
         # Duration/activity are interest signals, not boundary or point confidence.
-        unit.ranking_score = (0.35 * -math.expm1(-duration / 20) + 0.4 * -math.expm1(-len(inside) / 8)
-                              + 0.25 * min(unit.features["peak_action_score"], 1))
+        base_score = (
+            0.35 * -math.expm1(-duration / 20)
+            + 0.4 * -math.expm1(-len(inside) / 8)
+            + 0.25 * min(unit.features["peak_action_score"], 1)
+        )
         if unit.unit_type == "scoring_play":
-            unit.ranking_score += 1
+            base_score += 1
         elif unit.unit_type == "motion_candidate":
-            unit.ranking_score = 0.55 * unit.features["motion_seed_score"] + 0.45 * unit.ranking_score
+            base_score = 0.55 * unit.features["motion_seed_score"] + 0.45 * base_score
+
+        total_score = base_score
+        if shuttle_fn is not None:
+            s_feats = shuttle_fn(shuttle_analysis, unit.play_start_s, unit.play_end_s)
+            unit.features.update(s_feats)
+            total_score += 0.35 * s_feats["shuttle_score"]
+        if audio_fn is not None:
+            a_feats = audio_fn(audio_analysis, unit.play_start_s, unit.play_end_s)
+            unit.features.update(a_feats)
+            total_score += 0.25 * a_feats["audio_score"]
+        if shuttle_fn is not None or audio_fn is not None:
+            unit.features["pose_ranking_score"] = round(float(base_score), 6)
+        unit.ranking_score = total_score
+    return units
+
+
+def select_units(
+    units: list[GameUnit],
+    max_highlights: int = 5,
+    budget_s: float = 120,
+    verified_only: bool = False,
+) -> list[GameUnit]:
+    """Greedily pick whole units by descending ranking_score within count and duration budgets."""
+    if max_highlights < 0 or not math.isfinite(budget_s) or budget_s < 0:
+        raise ValueError("Selection budgets must be finite and nonnegative")
     selected, used = [], 0.0
     for unit in sorted(units, key=lambda u: (-u.ranking_score, u.play_start_s)):
         if len(selected) >= max_highlights:
@@ -200,3 +332,20 @@ def rank_units(units: list[GameUnit], actions: list, max_highlights: int = 5, bu
         selected.append(unit)
         used += length
     return sorted(selected, key=lambda u: u.play_start_s)
+
+
+def rank_units(
+    units: list[GameUnit],
+    actions: list,
+    max_highlights: int = 5,
+    budget_s: float = 120,
+    verified_only: bool = False,
+    *,
+    shuttle_analysis: dict | None = None,
+    audio_analysis: dict | None = None,
+) -> list[GameUnit]:
+    """Rank entire units; a duration budget never cuts a rally in half."""
+    if max_highlights < 0 or not math.isfinite(budget_s) or budget_s < 0:
+        raise ValueError("Selection budgets must be finite and nonnegative")
+    score_units(units, actions, shuttle_analysis=shuttle_analysis, audio_analysis=audio_analysis)
+    return select_units(units, max_highlights=max_highlights, budget_s=budget_s, verified_only=verified_only)

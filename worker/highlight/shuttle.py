@@ -1,0 +1,961 @@
+"""TrackNetV3 shuttlecock tracking and badminton rally/hit analysis.
+
+Implements the official TrackNetV3 (MIT, qaz812345/TrackNetV3) UNet architecture
+for GPU shuttlecock heatmap tracking plus deterministic trajectory analysis
+(direct hit detection, net crossings, and rally segmentation).
+
+Invariants:
+- Direct heatmap detections (`observation_kind="observed"`) are strictly
+  separated from gap-filled points (`observation_kind="interpolated"`).
+- Interpolated points never verify hits, net crossings, or landings.
+- Tracking loss or stillness never marks a rally boundary as `verified=True`.
+- GPU inference never falls back silently to CPU.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+
+from worker.highlight.court import load_net, load_polygon
+from worker.highlight.extract_pose import MODELS_DIR
+from worker.highlight.game_units import SportEvent
+from worker.highlight.pose import file_identity
+from worker.highlight.video import resolve_device
+
+TRACKNET_HEIGHT = 288
+TRACKNET_WIDTH = 512
+DEFAULT_TRACKNET_MODEL = "tracknetv3.pt"
+
+
+class Conv2DBlock(nn.Module):
+    """Conv2d -> BatchNorm2d -> ReLU block matching official TrackNetV3 state_dict keys."""
+
+    def __init__(self, in_dim: int, out_dim: int, kernel_size: int = 3):
+        super().__init__()
+        self.conv = nn.Conv2d(in_dim, out_dim, kernel_size=kernel_size, padding="same", bias=False)
+        self.bn = nn.BatchNorm2d(out_dim)
+        self.relu = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.relu(self.bn(self.conv(x)))
+
+
+class Double2DConv(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int):
+        super().__init__()
+        self.conv_1 = Conv2DBlock(in_dim, out_dim)
+        self.conv_2 = Conv2DBlock(out_dim, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv_2(self.conv_1(x))
+
+
+class Triple2DConv(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int):
+        super().__init__()
+        self.conv_1 = Conv2DBlock(in_dim, out_dim)
+        self.conv_2 = Conv2DBlock(out_dim, out_dim)
+        self.conv_3 = Conv2DBlock(out_dim, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv_3(self.conv_2(self.conv_1(x)))
+
+
+class TrackNetV3Net(nn.Module):
+    """Official TrackNetV3 UNet predicting per-frame shuttlecock probability heatmaps."""
+
+    def __init__(self, in_dim: int = 27, out_dim: int = 8):
+        super().__init__()
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.down_block_1 = Double2DConv(in_dim, 64)
+        self.down_block_2 = Double2DConv(64, 128)
+        self.down_block_3 = Triple2DConv(128, 256)
+        self.bottleneck = Triple2DConv(256, 512)
+        self.up_block_1 = Triple2DConv(768, 256)
+        self.up_block_2 = Double2DConv(384, 128)
+        self.up_block_3 = Double2DConv(192, 64)
+        self.predictor = nn.Conv2d(64, out_dim, kernel_size=(1, 1))
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x1 = self.down_block_1(x)
+        x = nn.functional.max_pool2d(x1, kernel_size=2, stride=2)
+        x2 = self.down_block_2(x)
+        x = nn.functional.max_pool2d(x2, kernel_size=2, stride=2)
+        x3 = self.down_block_3(x)
+        x = nn.functional.max_pool2d(x3, kernel_size=2, stride=2)
+        x = self.bottleneck(x)
+        x = torch.cat([nn.functional.interpolate(x, scale_factor=2, mode="nearest"), x3], dim=1)
+        x = self.up_block_1(x)
+        x = torch.cat([nn.functional.interpolate(x, scale_factor=2, mode="nearest"), x2], dim=1)
+        x = self.up_block_2(x)
+        x = torch.cat([nn.functional.interpolate(x, scale_factor=2, mode="nearest"), x1], dim=1)
+        x = self.up_block_3(x)
+        return self.sigmoid(self.predictor(x))
+
+
+def _extract_state_dict(payload: Any) -> dict[str, torch.Tensor]:
+    if isinstance(payload, dict):
+        for key in ("model", "state_dict", "net", "model_state_dict"):
+            if key in payload and isinstance(payload[key], dict):
+                payload = payload[key]
+                break
+    if not isinstance(payload, dict):
+        raise ValueError("Unsupported TrackNetV3 checkpoint format; expected state_dict mapping")
+    cleaned = {}
+    for k, v in payload.items():
+        if isinstance(v, torch.Tensor):
+            cleaned[k[7:] if k.startswith("module.") else k] = v
+    return cleaned
+
+
+def infer_tracknet_dims(state_dict: dict[str, torch.Tensor]) -> tuple[int, int, str]:
+    """Infer (in_dim, seq_len, bg_mode) directly from TrackNetV3 checkpoint tensor shapes."""
+    first_key = "down_block_1.conv_1.conv.weight"
+    last_key = "predictor.weight"
+    if first_key not in state_dict or last_key not in state_dict:
+        raise ValueError(
+            "Checkpoint is missing TrackNetV3 layers "
+            f"({first_key}, {last_key}); verify it is a TrackNetV3 weight file"
+        )
+    in_dim = int(state_dict[first_key].shape[1])
+    seq_len = int(state_dict[last_key].shape[0])
+    if in_dim == (seq_len + 1) * 3:
+        bg_mode = "concat"
+    elif in_dim == seq_len * 3:
+        bg_mode = ""
+    else:
+        raise ValueError(f"Unsupported TrackNetV3 input channels {in_dim} for seq_len={seq_len}")
+    return in_dim, seq_len, bg_mode
+
+
+def load_tracknetv3(checkpoint_path: str | Path, device: str | None = None) -> tuple[TrackNetV3Net, dict[str, Any]]:
+    """Load a TrackNetV3 PyTorch checkpoint strictly on the requested GPU device."""
+    path = Path(checkpoint_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"TrackNetV3 checkpoint not found: {path}. "
+            f"Place an official TrackNetV3 .pt weight file (MIT, qaz812345/TrackNetV3) at {path}."
+        )
+    resolved = resolve_device(device)
+    raw = torch.load(str(path), map_location="cpu", weights_only=False)
+    state_dict = _extract_state_dict(raw)
+    in_dim, seq_len, bg_mode = infer_tracknet_dims(state_dict)
+    model = TrackNetV3Net(in_dim=in_dim, out_dim=seq_len)
+    model.load_state_dict(state_dict, strict=True)
+    model.eval()
+    model.to(resolved)
+    return model, {"in_dim": in_dim, "seq_len": seq_len, "bg_mode": bg_mode, "device": resolved}
+
+
+@dataclass(frozen=True)
+class ShuttlePoint:
+    frame_index: int
+    time_s: float
+    x: float
+    y: float
+    visibility: int
+    confidence: float
+    observation_kind: str = "observed"  # "observed" | "interpolated"
+
+
+@dataclass(frozen=True)
+class ShuttleHit:
+    frame_index: int
+    time_s: float
+    x: float
+    y: float
+    angle_change_deg: float
+    speed_before_px_s: float
+    speed_after_px_s: float
+    speed_ratio: float
+    is_smash_candidate: bool
+    confidence: float
+
+
+@dataclass(frozen=True)
+class ShuttleRally:
+    start_s: float
+    end_s: float
+    start_frame: int
+    end_frame: int
+    hit_count: int
+    smash_candidate_count: int
+    net_crossings: int
+    observed_points: int
+    interpolated_points: int
+    peak_speed_px_s: float
+    path_length_px: float
+    verified: bool = False  # Tracking alone never verifies official service/ground landing
+
+
+def extract_heatmap_peak(
+    heatmap: np.ndarray,
+    *,
+    src_width: int,
+    src_height: int,
+    threshold: float = 0.5,
+) -> tuple[bool, float, float, float]:
+    """Decode one (H, W) probability heatmap into source pixel coordinates and confidence."""
+    if heatmap.ndim != 2 or heatmap.size == 0:
+        return False, 0.0, 0.0, 0.0
+    max_val = float(np.max(heatmap))
+    if not math.isfinite(max_val) or max_val < threshold:
+        return False, 0.0, 0.0, max(0.0, max_val) if math.isfinite(max_val) else 0.0
+    mask = (heatmap >= threshold).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if num_labels <= 1:
+        py, px = np.unravel_index(int(np.argmax(heatmap)), heatmap.shape)
+        x = (float(px) + 0.5) * (src_width / heatmap.shape[1])
+        y = (float(py) + 0.5) * (src_height / heatmap.shape[0])
+        return True, x, y, max_val
+    # Choose the connected component containing the highest heatmap peak.
+    best_label = 1
+    best_peak = -1.0
+    for label_idx in range(1, num_labels):
+        comp_peak = float(np.max(heatmap[labels == label_idx]))
+        if comp_peak > best_peak:
+            best_peak = comp_peak
+            best_label = label_idx
+    ys, xs = np.nonzero(labels == best_label)
+    weights = heatmap[ys, xs].astype(np.float64)
+    total = float(weights.sum())
+    if total <= 0:
+        return False, 0.0, 0.0, 0.0
+    cx = float(np.dot(xs, weights) / total)
+    cy = float(np.dot(ys, weights) / total)
+    x = (cx + 0.5) * (src_width / heatmap.shape[1])
+    y = (cy + 0.5) * (src_height / heatmap.shape[0])
+    return True, x, y, best_peak
+
+
+def interpolate_short_gaps(
+    points: list[ShuttlePoint],
+    *,
+    max_gap_frames: int = 4,
+    fps: float = 30.0,
+) -> list[ShuttlePoint]:
+    """Fill short missing spans linearly as strictly separate `interpolated` records.
+
+    Direct observations (`observed`) remain unchanged. Interpolated coordinates
+    are for continuity inspection only and must never be used to verify hits,
+    net crossings, or landings.
+    """
+    if max_gap_frames <= 0 or len(points) < 2:
+        return list(points)
+    observed = sorted(
+        (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
+        key=lambda p: p.frame_index,
+    )
+    if len(observed) < 2:
+        return list(observed)
+    result: list[ShuttlePoint] = [observed[0]]
+    for prev_pt, next_pt in zip(observed, observed[1:]):
+        frame_gap = next_pt.frame_index - prev_pt.frame_index
+        if 1 < frame_gap <= max_gap_frames + 1:
+            dt = next_pt.time_s - prev_pt.time_s
+            for step in range(1, frame_gap):
+                alpha = step / frame_gap
+                frame_idx = prev_pt.frame_index + step
+                time_s = prev_pt.time_s + (dt * alpha if dt > 0 else step / max(fps, 1e-6))
+                result.append(
+                    ShuttlePoint(
+                        frame_index=frame_idx,
+                        time_s=time_s,
+                        x=prev_pt.x + (next_pt.x - prev_pt.x) * alpha,
+                        y=prev_pt.y + (next_pt.y - prev_pt.y) * alpha,
+                        visibility=1,
+                        confidence=min(prev_pt.confidence, next_pt.confidence) * 0.5,
+                        observation_kind="interpolated",
+                    )
+                )
+        result.append(next_pt)
+    return result
+
+
+def _filter_static_shuttle_points(
+    observed: list[ShuttlePoint],
+    *,
+    frame_diag: float,
+    window_s: float = 1.0,
+    static_radius_ratio: float = 0.008,
+) -> list[ShuttlePoint]:
+    """Exclude stationary floor/spare shuttles whose position barely changes over >= window_s."""
+    if len(observed) < 3:
+        return list(observed)
+    radius_px = max(6.0, frame_diag * static_radius_ratio)
+    active: list[ShuttlePoint] = []
+    n = len(observed)
+    left = 0
+    right = 0
+    for i, pt in enumerate(observed):
+        while left < i and pt.time_s - observed[left].time_s > window_s:
+            left += 1
+        while right + 1 < n and observed[right + 1].time_s - pt.time_s <= window_s:
+            right += 1
+        neighbors = observed[left : right + 1]
+        if len(neighbors) >= 3 and (neighbors[-1].time_s - neighbors[0].time_s) >= window_s * 0.5:
+            max_disp = max(math.hypot(p.x - pt.x, p.y - pt.y) for p in neighbors)
+            if max_disp < radius_px:
+                continue
+        active.append(pt)
+    return active
+
+
+def detect_shuttle_hits(
+    points: list[ShuttlePoint],
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    min_angle_deg: float = 42.0,
+    min_speed_surge_ratio: float = 1.85,
+    max_gap_s: float = 0.35,
+    min_hit_gap_s: float = 0.20,
+) -> list[ShuttleHit]:
+    """Detect candidate racket-shuttle hit moments from direct observed shuttle points only."""
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    observed = sorted(
+        (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
+        key=lambda p: p.frame_index,
+    )
+    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
+    if len(active) < 3:
+        return []
+
+    min_leg_px = max(5.0, frame_diag * 0.004)
+    min_post_speed_px_s = frame_diag * 0.14
+    smash_speed_px_s = frame_diag * 0.42
+    raw_hits: list[ShuttleHit] = []
+
+    for p0, p1, p2 in zip(active, active[1:], active[2:]):
+        dt1 = p1.time_s - p0.time_s
+        dt2 = p2.time_s - p1.time_s
+        if not (0.0 < dt1 <= max_gap_s and 0.0 < dt2 <= max_gap_s):
+            continue
+        dx1, dy1 = p1.x - p0.x, p1.y - p0.y
+        dx2, dy2 = p2.x - p1.x, p2.y - p1.y
+        d1 = math.hypot(dx1, dy1)
+        d2 = math.hypot(dx2, dy2)
+        if max(d1, d2) < min_leg_px:
+            continue
+        v1 = d1 / dt1
+        v2 = d2 / dt2
+        speed_ratio = v2 / max(v1, 1.0)
+        if d1 > 1e-6 and d2 > 1e-6:
+            cos_theta = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2) / (d1 * d2)))
+            angle_deg = math.degrees(math.acos(cos_theta))
+        else:
+            angle_deg = 0.0
+        turned = angle_deg >= min_angle_deg and max(v1, v2) >= min_post_speed_px_s * 0.75
+        surged = speed_ratio >= min_speed_surge_ratio and v2 >= min_post_speed_px_s
+        if not (turned or surged):
+            continue
+        # Smash candidate: fast post-hit flight with downward/steep acceleration or sharp angle.
+        is_smash = v2 >= smash_speed_px_s and (dy2 > 0 or angle_deg >= 60.0)
+        raw_hits.append(
+            ShuttleHit(
+                frame_index=p1.frame_index,
+                time_s=p1.time_s,
+                x=p1.x,
+                y=p1.y,
+                angle_change_deg=round(angle_deg, 2),
+                speed_before_px_s=round(v1, 2),
+                speed_after_px_s=round(v2, 2),
+                speed_ratio=round(speed_ratio, 3),
+                is_smash_candidate=bool(is_smash),
+                confidence=round(float(p1.confidence), 4),
+            )
+        )
+
+    # Non-maximum suppression across close frames keeping the strongest deflection/speed peak.
+    hits: list[ShuttleHit] = []
+    for candidate in raw_hits:
+        if hits and (candidate.time_s - hits[-1].time_s) < min_hit_gap_s:
+            prev = hits[-1]
+            cand_strength = candidate.speed_after_px_s + candidate.angle_change_deg * 4.0
+            prev_strength = prev.speed_after_px_s + prev.angle_change_deg * 4.0
+            if cand_strength > prev_strength:
+                hits[-1] = candidate
+        else:
+            hits.append(candidate)
+    return hits
+
+
+def _default_net_segment(
+    court_polygon: list[list[float]] | None,
+    width: int,
+    height: int,
+) -> list[list[float]]:
+    if court_polygon and len(court_polygon) == 4:
+        pts = np.asarray(court_polygon, dtype=float)
+        # Split polygon into top two and bottom two corners to approximate midline.
+        order = np.argsort(pts[:, 1])
+        top = pts[order[:2]]
+        bot = pts[order[2:]]
+        top = top[np.argsort(top[:, 0])]
+        bot = bot[np.argsort(bot[:, 0])]
+        left_mid = 0.5 * (top[0] + bot[0])
+        right_mid = 0.5 * (top[1] + bot[1])
+        return [[float(left_mid[0]), float(left_mid[1])], [float(right_mid[0]), float(right_mid[1])]]
+    return [[0.0, height * 0.5], [float(width), height * 0.5]]
+
+
+def count_net_crossings(
+    points: list[ShuttlePoint],
+    net_segment: list[list[float]] | None,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    court_polygon: list[list[float]] | None = None,
+    max_gap_s: float = 0.55,
+) -> int:
+    """Count direct observed shuttle transitions across the net line (ignoring static shuttles)."""
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    observed = sorted(
+        (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
+        key=lambda p: p.frame_index,
+    )
+    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
+    if len(active) < 2:
+        return 0
+    seg = net_segment if (net_segment and len(net_segment) == 2) else _default_net_segment(court_polygon, width, height)
+    (ax, ay), (bx, by) = seg
+    dx, dy = bx - ax, by - ay
+    seg_len = math.hypot(dx, dy)
+    if seg_len <= 1e-6:
+        return 0
+    margin_px = max(4.0, frame_diag * 0.004)
+    crossings = 0
+    prev_side = 0
+    prev_t = -math.inf
+    for pt in active:
+        signed_dist = ((pt.x - ax) * dy - (pt.y - ay) * dx) / seg_len
+        if abs(signed_dist) < margin_px:
+            continue
+        side = 1 if signed_dist > 0 else -1
+        if prev_side != 0 and side != prev_side and (pt.time_s - prev_t) <= max_gap_s:
+            crossings += 1
+        prev_side = side
+        prev_t = pt.time_s
+    return crossings
+
+
+def detect_shuttle_rallies(
+    points: list[ShuttlePoint],
+    duration_s: float,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    net_segment: list[list[float]] | None = None,
+    court_polygon: list[list[float]] | None = None,
+    max_inactive_gap_s: float = 2.2,
+    min_duration_s: float = 1.2,
+    min_observed_points: int = 4,
+) -> tuple[list[ShuttleHit], list[ShuttleRally]]:
+    """Segment active shuttle flight intervals into unverified rally candidates and hit events."""
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    observed = sorted(
+        (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
+        key=lambda p: p.frame_index,
+    )
+    interpolated = [p for p in points if p.visibility == 1 and p.observation_kind == "interpolated"]
+    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
+    hits = detect_shuttle_hits(active, width=width, height=height)
+    if len(active) < min_observed_points:
+        return hits, []
+
+    groups: list[list[ShuttlePoint]] = [[active[0]]]
+    for pt in active[1:]:
+        if pt.time_s - groups[-1][-1].time_s <= max_inactive_gap_s:
+            groups[-1].append(pt)
+        else:
+            groups.append([pt])
+
+    min_path_px = frame_diag * 0.12
+    rallies: list[ShuttleRally] = []
+    for group in groups:
+        if len(group) < min_observed_points:
+            continue
+        start_s = max(0.0, group[0].time_s)
+        end_s = min(duration_s, group[-1].time_s) if duration_s > 0 else group[-1].time_s
+        if (end_s - start_s) < min_duration_s:
+            continue
+        path_len = 0.0
+        peak_speed = 0.0
+        for a, b in zip(group, group[1:]):
+            dist = math.hypot(b.x - a.x, b.y - a.y)
+            path_len += dist
+            dt = b.time_s - a.time_s
+            if 0.0 < dt <= 0.5:
+                peak_speed = max(peak_speed, dist / dt)
+        if path_len < min_path_px:
+            continue
+        group_hits = [h for h in hits if start_s <= h.time_s <= end_s]
+        crossings = count_net_crossings(
+            group,
+            net_segment,
+            width=width,
+            height=height,
+            court_polygon=court_polygon,
+        )
+        interp_count = sum(1 for p in interpolated if start_s <= p.time_s <= end_s)
+        rallies.append(
+            ShuttleRally(
+                start_s=round(start_s, 4),
+                end_s=round(end_s, 4),
+                start_frame=group[0].frame_index,
+                end_frame=group[-1].frame_index,
+                hit_count=len(group_hits),
+                smash_candidate_count=sum(1 for h in group_hits if h.is_smash_candidate),
+                net_crossings=crossings,
+                observed_points=len(group),
+                interpolated_points=interp_count,
+                peak_speed_px_s=round(peak_speed, 2),
+                path_length_px=round(path_len, 2),
+                verified=False,
+            )
+        )
+    return hits, rallies
+
+
+def shuttle_to_events(
+    rallies: list[ShuttleRally],
+    hits: list[ShuttleHit],
+    *,
+    court_id: str = "main",
+) -> list[SportEvent]:
+    """Convert TrackNetV3 rallies/hits into unverified SportEvent records."""
+    events: list[SportEvent] = []
+    for i, rally in enumerate(rallies, 1):
+        events.append(
+            SportEvent(
+                time_s=rally.start_s,
+                kind="shuttle_in_flight",
+                court_id=court_id,
+                source="tracknetv3",
+                verified=False,
+                event_id=f"tracknet-rally-{i}-start",
+                data={"frame_index": rally.start_frame, "role": "rally_start_candidate"},
+            )
+        )
+        events.append(
+            SportEvent(
+                time_s=rally.end_s,
+                kind="shuttle_missing",
+                court_id=court_id,
+                source="tracknetv3",
+                verified=False,
+                event_id=f"tracknet-rally-{i}-end",
+                data={"frame_index": rally.end_frame, "role": "rally_end_candidate"},
+            )
+        )
+    for i, hit in enumerate(hits, 1):
+        events.append(
+            SportEvent(
+                time_s=hit.time_s,
+                kind="hit",
+                court_id=court_id,
+                source="tracknetv3",
+                confidence=min(1.0, max(0.0, hit.confidence)),
+                verified=False,
+                event_id=f"tracknet-hit-{i}",
+                data={
+                    "frame_index": hit.frame_index,
+                    "is_smash_candidate": hit.is_smash_candidate,
+                    "speed_after_px_s": hit.speed_after_px_s,
+                    "angle_change_deg": hit.angle_change_deg,
+                },
+            )
+        )
+    return sorted(events, key=lambda e: e.time_s)
+
+
+def shuttle_features_for_interval(
+    analysis: dict[str, Any] | None,
+    start_s: float,
+    end_s: float,
+) -> dict[str, Any]:
+    """Summarize TrackNetV3 observations inside [start_s, end_s] for highlight ranking."""
+    empty = {
+        "shuttle_observed_points": 0,
+        "shuttle_interpolated_points": 0,
+        "shuttle_hit_count": 0,
+        "shuttle_smash_count": 0,
+        "shuttle_net_crossings": 0,
+        "shuttle_peak_speed_px_s": 0.0,
+        "shuttle_score": 0.0,
+    }
+    if not analysis or end_s <= start_s:
+        return empty
+    width = int(analysis.get("width") or 1920)
+    height = int(analysis.get("height") or 1080)
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    raw_points = [
+        ShuttlePoint(**p) if isinstance(p, dict) else p
+        for p in analysis.get("points", [])
+        if start_s <= (p["time_s"] if isinstance(p, dict) else p.time_s) <= end_s
+    ]
+    observed = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "observed"]
+    interpolated = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "interpolated"]
+    hits = [
+        h
+        for h in analysis.get("hits", [])
+        if start_s <= (h["time_s"] if isinstance(h, dict) else h.time_s) <= end_s
+    ]
+    smash_count = sum(
+        1 for h in hits if (h["is_smash_candidate"] if isinstance(h, dict) else h.is_smash_candidate)
+    )
+    peak_speed = max(
+        ((h["speed_after_px_s"] if isinstance(h, dict) else h.speed_after_px_s) for h in hits),
+        default=0.0,
+    )
+    if peak_speed <= 0.0 and len(observed) >= 2:
+        for a, b in zip(observed, observed[1:]):
+            dt = b.time_s - a.time_s
+            if 0.0 < dt <= 0.5:
+                peak_speed = max(peak_speed, math.hypot(b.x - a.x, b.y - a.y) / dt)
+    crossings = count_net_crossings(
+        observed,
+        analysis.get("net"),
+        width=width,
+        height=height,
+        court_polygon=analysis.get("court_polygon"),
+    )
+    hit_term = -math.expm1(-len(hits) / 5.0)
+    cross_term = -math.expm1(-crossings / 4.0)
+    smash_term = -math.expm1(-smash_count / 1.5)
+    speed_norm = min(1.0, peak_speed / max(frame_diag * 0.55, 1.0))
+    score = 0.35 * hit_term + 0.30 * cross_term + 0.20 * smash_term + 0.15 * speed_norm
+    return {
+        "shuttle_observed_points": len(observed),
+        "shuttle_interpolated_points": len(interpolated),
+        "shuttle_hit_count": len(hits),
+        "shuttle_smash_count": smash_count,
+        "shuttle_net_crossings": crossings,
+        "shuttle_peak_speed_px_s": round(float(peak_speed), 2),
+        "shuttle_score": round(float(max(0.0, min(1.0, score))), 4),
+    }
+
+
+def compute_median_background(
+    video_path: Path,
+    *,
+    sample_count: int = 16,
+    width: int = TRACKNET_WIDTH,
+    height: int = TRACKNET_HEIGHT,
+) -> np.ndarray:
+    """Estimate static court background as (3, H, W) float32 in [0, 1] for TrackNetV3 bg_mode='concat'."""
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        capture.release()
+        raise ValueError(f"Cannot open video for TrackNetV3 background estimation: {video_path}")
+    try:
+        total = max(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
+        indices = np.linspace(0, max(total - 1, 0), num=min(sample_count, total), dtype=int)
+        samples: list[np.ndarray] = []
+        for idx in indices:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ok, bgr = capture.read()
+            if not ok:
+                continue
+            rgb = cv2.cvtColor(cv2.resize(bgr, (width, height)), cv2.COLOR_BGR2RGB)
+            samples.append(rgb)
+        if not samples:
+            raise RuntimeError(f"Could not decode any frames from {video_path}")
+        median_rgb = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32) / 255.0
+        return np.transpose(median_rgb, (2, 0, 1))
+    finally:
+        capture.release()
+
+
+def track_video_shuttle(
+    video_path: Path,
+    checkpoint_path: Path,
+    *,
+    device: str | None = None,
+    court_path: Path | None = None,
+    stride: int = 1,
+    threshold: float = 0.5,
+    batch_size: int = 4,
+    interpolate_max_gap: int = 4,
+) -> dict[str, Any]:
+    """Run TrackNetV3 on GPU over a video and return JSON-serializable shuttle observations & rallies."""
+    if stride < 1:
+        raise ValueError("stride must be positive")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    t_start = time.perf_counter()
+    model, model_meta = load_tracknetv3(checkpoint_path, device=device)
+    seq_len = int(model_meta["seq_len"])
+    bg_mode = str(model_meta["bg_mode"])
+    resolved_device = str(model_meta["device"])
+    t_loaded = time.perf_counter()
+
+    bg_tensor = compute_median_background(video_path) if bg_mode == "concat" else None
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        capture.release()
+        raise ValueError(f"Cannot open video for TrackNetV3: {video_path}")
+    try:
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        if fps <= 0:
+            raise ValueError(f"Video has invalid FPS: {video_path}")
+
+        court_polygon = load_polygon(court_path, width, height) if court_path else None
+        net_segment = load_net(court_path, width, height) if court_path else None
+
+        direct_points: list[ShuttlePoint] = []
+        pending_windows: list[tuple[list[tuple[int, float]], np.ndarray]] = []
+        buf_meta: list[tuple[int, float]] = []
+        buf_imgs: list[np.ndarray] = []
+        frame_index = 0
+        first_ms: float | None = None
+        inference_s = 0.0
+        batches_run = 0
+
+        def flush_windows() -> None:
+            nonlocal inference_s, batches_run
+            if not pending_windows:
+                return
+            x_np = np.stack([item[1] for item in pending_windows], axis=0)
+            x_t = torch.from_numpy(x_np).to(resolved_device, dtype=torch.float32)
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                preds = model(x_t).detach().cpu().numpy()
+            inference_s += time.perf_counter() - t0
+            batches_run += 1
+            for (meta_seq, _), heatmaps in zip(pending_windows, preds):
+                for (f_idx, f_time), hm in zip(meta_seq, heatmaps[: len(meta_seq)]):
+                    found, px, py, conf = extract_heatmap_peak(
+                        hm,
+                        src_width=width,
+                        src_height=height,
+                        threshold=threshold,
+                    )
+                    if found:
+                        direct_points.append(
+                            ShuttlePoint(
+                                frame_index=f_idx,
+                                time_s=round(f_time, 6),
+                                x=round(px, 2),
+                                y=round(py, 2),
+                                visibility=1,
+                                confidence=round(conf, 4),
+                                observation_kind="observed",
+                            )
+                        )
+            pending_windows.clear()
+
+        def enqueue_sequence(meta_seq: list[tuple[int, float]], imgs_seq: list[np.ndarray]) -> None:
+            padded_imgs = list(imgs_seq)
+            while len(padded_imgs) < seq_len:
+                padded_imgs.append(padded_imgs[-1])
+            channels = [bg_tensor] if bg_tensor is not None else []
+            channels.extend(padded_imgs)
+            stacked = np.concatenate(channels, axis=0)
+            pending_windows.append((list(meta_seq), stacked))
+            if len(pending_windows) >= batch_size:
+                flush_windows()
+
+        while capture.grab():
+            idx = frame_index
+            frame_index += 1
+            if idx % stride:
+                continue
+            ok, bgr = capture.retrieve()
+            if not ok:
+                break
+            pts_ms = capture.get(cv2.CAP_PROP_POS_MSEC)
+            if first_ms is None:
+                first_ms = pts_ms
+            time_s = max(0.0, (pts_ms - first_ms) / 1000.0)
+            rgb = cv2.cvtColor(cv2.resize(bgr, (TRACKNET_WIDTH, TRACKNET_HEIGHT)), cv2.COLOR_BGR2RGB)
+            chw = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))
+            buf_meta.append((idx, time_s))
+            buf_imgs.append(chw)
+            if len(buf_meta) == seq_len:
+                enqueue_sequence(buf_meta, buf_imgs)
+                buf_meta.clear()
+                buf_imgs.clear()
+        if buf_meta:
+            enqueue_sequence(buf_meta, buf_imgs)
+        flush_windows()
+    finally:
+        capture.release()
+
+    duration_s = frame_index / fps if frame_index > 0 else 0.0
+    all_points = interpolate_short_gaps(direct_points, max_gap_frames=interpolate_max_gap, fps=fps / stride)
+    hits, rallies = detect_shuttle_rallies(
+        all_points,
+        duration_s,
+        width=width,
+        height=height,
+        net_segment=net_segment,
+        court_polygon=court_polygon,
+    )
+    total_s = time.perf_counter() - t_start
+    return {
+        "video": str(video_path.resolve()),
+        "source_identity": file_identity(video_path),
+        "checkpoint": str(checkpoint_path.resolve()),
+        "checkpoint_identity": file_identity(checkpoint_path),
+        "model": {
+            "name": "tracknetv3",
+            "seq_len": seq_len,
+            "bg_mode": bg_mode,
+            "input_size": [TRACKNET_WIDTH, TRACKNET_HEIGHT],
+            "device": resolved_device,
+        },
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "frames": frame_index,
+        "stride": stride,
+        "duration_s": round(duration_s, 4),
+        "court_polygon": court_polygon,
+        "net": net_segment,
+        "timing": {
+            "load_s": round(t_loaded - t_start, 4),
+            "inference_s": round(inference_s, 4),
+            "total_s": round(total_s, 4),
+            "batches": batches_run,
+        },
+        "summary": {
+            "observed_points": len(direct_points),
+            "interpolated_points": len(all_points) - len(direct_points),
+            "hit_count": len(hits),
+            "smash_candidate_count": sum(1 for h in hits if h.is_smash_candidate),
+            "rally_count": len(rallies),
+        },
+        "points": [asdict(p) for p in all_points],
+        "hits": [asdict(h) for h in hits],
+        "rallies": [asdict(r) for r in rallies],
+        "note": (
+            "TrackNetV3 observations separate direct heatmap detections (`observed`) from "
+            "short-gap linear fills (`interpolated`). Rally boundaries are unverified estimates."
+        ),
+    }
+
+
+def load_shuttle_evidence(path: Path, video: Path) -> dict[str, Any]:
+    """Load and validate saved TrackNetV3 evidence against the target source video."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if Path(data["video"]).resolve() != video.resolve():
+        raise ValueError("Shuttle evidence belongs to a different source video")
+    if data.get("source_identity") is not None and data["source_identity"] != file_identity(video):
+        raise ValueError("Source video changed since shuttle tracking")
+    return data
+
+
+def to_model_evidence_stream(analysis: dict[str, Any], video_path: Path) -> dict[str, Any]:
+    """Convert TrackNetV3 output into the standard `model_evidence.py` external stream schema."""
+    width = int(analysis["width"])
+    height = int(analysis["height"])
+    half_box = max(4.0, min(width, height) * 0.006)
+    rows = []
+    for p in sorted(analysis.get("points", []), key=lambda item: int(item["frame_index"])):
+        if p.get("visibility", 0) != 1:
+            continue
+        px = min(max(0.0, float(p["x"])), float(width - 1))
+        py = min(max(0.0, float(p["y"])), float(height - 1))
+        x1 = max(0.0, px - half_box)
+        y1 = max(0.0, py - half_box)
+        x2 = min(float(width), max(x1 + 1.0, px + half_box))
+        y2 = min(float(height), max(y1 + 1.0, py + half_box))
+        rows.append(
+            {
+                "frame_index": int(p["frame_index"]),
+                "time_s": float(p["time_s"]),
+                "time_basis": "source_decoder",
+                "crop": [0, 0, width, height],
+                "objects": [
+                    {
+                        "label": "shuttlecock",
+                        "confidence": float(p["confidence"]),
+                        "box": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+                        "point": [round(px, 2), round(py, 2)],
+                        "geometry_kind": "point",
+                        "observation_kind": str(p.get("observation_kind", "observed")),
+                    }
+                ],
+            }
+        )
+    ckpt_name = Path(str(analysis.get("checkpoint", DEFAULT_TRACKNET_MODEL))).name or DEFAULT_TRACKNET_MODEL
+    device_name = str(analysis.get("model", {}).get("device", "gpu"))
+    return {
+        "schema_version": 1,
+        "video": str(video_path.resolve()),
+        "source_identity": analysis.get("source_identity", file_identity(video_path)),
+        "model": {
+            "name": "tracknetv3",
+            "checkpoint_id": ckpt_name,
+            "backend": f"pytorch:{device_name}",
+            "run_id": f"tracknetv3-{ckpt_name}",
+            "role": "ball_shuttle_tracker",
+            "checkpoint_identity": analysis.get("checkpoint_identity"),
+        },
+        "rows": rows,
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("video", type=Path)
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=MODELS_DIR / DEFAULT_TRACKNET_MODEL,
+        help=f"TrackNetV3 checkpoint path (default: models/{DEFAULT_TRACKNET_MODEL})",
+    )
+    parser.add_argument("--court", type=Path, help="optional court.json with polygon and net segment")
+    parser.add_argument("--device", help="GPU device (cuda:0 or mps; default: auto)")
+    parser.add_argument("--stride", type=int, default=1, help="frame stride (default: 1 for full shuttle continuity)")
+    parser.add_argument("--threshold", type=float, default=0.5, help="heatmap peak probability threshold in (0, 1]")
+    parser.add_argument("--batch-size", type=int, default=4, help="TrackNetV3 sequence batch size")
+    parser.add_argument("--interpolate-gap", type=int, default=4, help="max missing frames to interpolate for continuity")
+    parser.add_argument("--out-dir", type=Path, default=Path("outputs/shuttle"))
+    args = parser.parse_args(argv)
+    if args.stride < 1 or args.batch_size < 1 or args.interpolate_gap < 0:
+        parser.error("--stride and --batch-size must be positive; --interpolate-gap nonnegative")
+    if not math.isfinite(args.threshold) or not 0 < args.threshold <= 1:
+        parser.error("--threshold must be in (0, 1]")
+
+    result = track_video_shuttle(
+        args.video,
+        args.model,
+        device=args.device,
+        court_path=args.court,
+        stride=args.stride,
+        threshold=args.threshold,
+        batch_size=args.batch_size,
+        interpolate_max_gap=args.interpolate_gap,
+    )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = args.out_dir / f"{args.video.stem}_shuttle.json"
+    out_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    summary = result["summary"]
+    print(
+        f"shuttle  {summary['observed_points']} observed (+{summary['interpolated_points']} interpolated), "
+        f"{summary['hit_count']} hit(s) ({summary['smash_candidate_count']} smash candidates), "
+        f"{summary['rally_count']} rally candidate(s) in {result['timing']['total_s']:.2f} s"
+    )
+    print(f"saved    {out_path}")
+
+
+if __name__ == "__main__":
+    main()

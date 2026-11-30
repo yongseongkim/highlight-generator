@@ -1,4 +1,4 @@
-"""Fast badminton workflow: court evidence -> sparse pose -> ranking -> keyframe details."""
+"""Fast badminton workflow: court evidence -> sparse pose -> ranking -> keyframe details + optional TrackNetV3."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import numpy as np
 from worker.highlight import extract_pose
 from worker.highlight.badminton_events import Moment, keyframe_plan, rank_moments
 from worker.highlight.court import inspect_court
+from worker.highlight.objects import DEFAULT_YOLOE_MODEL, YoloEObjects, YoloObjects, require_yoloe_weights
 from worker.highlight.pose import load_poses
 from worker.highlight.sam import Sam3, require_weights
 from worker.highlight.video import resolve_device
@@ -28,11 +29,24 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--event-threshold", type=float, default=0.5, help="badminton motion score threshold in [0, 1]")
     parser.add_argument("--pre-seconds", type=float, default=3, help="badminton: context before a pose peak")
     parser.add_argument("--post-seconds", type=float, default=3, help="badminton: context after a pose peak")
-    parser.add_argument("--detail-backend", choices=["sam3", "yolo", "none"], default="sam3", help="badminton: optional keyframe object detector (default: sam3)")
+    parser.add_argument(
+        "--detail-backend",
+        choices=["yoloe", "sam3", "yolo", "none"],
+        default="yoloe",
+        help="badminton: keyframe object detector (default: yoloe; sam3 retained as opt-in comparison)",
+    )
+    parser.add_argument(
+        "--yoloe-model",
+        type=Path,
+        default=extract_pose.MODELS_DIR / DEFAULT_YOLOE_MODEL,
+        help=f"badminton: local YOLOE checkpoint for --detail-backend yoloe (default: models/{DEFAULT_YOLOE_MODEL})",
+    )
     parser.add_argument("--object-model", type=Path, help="badminton: local YOLO object checkpoint for --detail-backend yolo")
+    parser.add_argument("--shuttle-model", type=Path, help="badminton: optional TrackNetV3 .pt checkpoint for continuous shuttle tracking")
+    parser.add_argument("--shuttle-stride", type=int, default=1, help="badminton: TrackNetV3 frame stride (default: 1)")
     parser.add_argument("--detail-keyframes", "--sam-keyframes", type=int, default=3, help="badminton: 1-9 detail keyframes per selected moment (default: 3)")
     parser.add_argument("--max-detail-calls", "--max-sam-calls", type=int, default=90, help="badminton: hard per-video detail inference budget (default: 90)")
-    parser.add_argument("--detail-prompts", nargs="+", default=["badminton racket", "shuttlecock"], help="badminton: SAM text prompts, queried together on each crop")
+    parser.add_argument("--detail-prompts", nargs="+", default=["badminton racket", "shuttlecock"], help="badminton: open-vocabulary text prompts (YOLOE/SAM 3)")
 
 
 def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -41,18 +55,24 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("Badminton rates, scores and durations must be finite")
     if args.pose_fps <= 0 or args.highlight_budget < 0 or args.max_highlights < 0 or args.max_detail_calls < 0:
         parser.error("Pose FPS must be positive; budgets and counts must be nonnegative")
+    if args.shuttle_stride < 1:
+        parser.error("--shuttle-stride must be positive")
     if not 0 <= args.event_threshold <= 1 or not 1 <= args.detail_keyframes <= 9:
         parser.error("--event-threshold must be in [0, 1]; --detail-keyframes must be in [1, 9]")
     if args.pre_seconds < 0 or args.post_seconds < 0 or args.pre_seconds + args.post_seconds <= 0:
         parser.error("Context durations must be nonnegative with a positive total")
-    if args.no_sam and args.detail_backend == "sam3":
+    if args.no_sam and args.detail_backend in {"yoloe", "sam3"}:
         args.detail_backend = "none"
     # A zero call budget is a useful pose-only run, without loading any detail model.
     details_enabled = args.max_detail_calls > 0 and args.max_highlights > 0 and args.highlight_budget > 0
+    if args.detail_backend == "yoloe" and details_enabled:
+        require_yoloe_weights(args.yoloe_model)
     if args.detail_backend == "sam3" and details_enabled:
         require_weights(args.sam_model)
     if args.detail_backend == "yolo" and details_enabled and (args.object_model is None or not args.object_model.is_file()):
         parser.error("--detail-backend yolo requires a local --object-model checkpoint")
+    if args.shuttle_model is not None and not args.shuttle_model.is_file():
+        parser.error(f"--shuttle-model checkpoint not found: {args.shuttle_model}")
 
 
 def _crop_box(box: list[float] | np.ndarray, width: int, height: int) -> tuple[int, int, int, int]:
@@ -135,9 +155,16 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
     t0 = time.perf_counter()
     if not reused:
         print(f"stage YOLO pose on {device}: stride {stride}, width {input_width}", flush=True)
-        extract_pose.main([str(args.video), "--out-dir", str(args.out_dir), "--stride", str(stride),
-                           "--model", args.model, "--device", device, "--input-width", str(input_width),
-                           "--conf", str(args.conf), "--no-overlay"])
+        pose_argv = [
+            str(args.video), "--out-dir", str(args.out_dir), "--stride", str(stride),
+            "--model", args.model, "--device", device, "--input-width", str(input_width),
+            "--conf", str(args.conf), "--no-overlay",
+        ]
+        if getattr(args, "batch_size", 0) > 0:
+            pose_argv.extend(["--batch-size", str(args.batch_size)])
+        if getattr(args, "tensorrt", False):
+            pose_argv.append("--tensorrt")
+        extract_pose.main(pose_argv)
     poses, meta = load_poses(pose_path)
     timings.update(pose_reused=reused, pose_stage_s=time.perf_counter() - t0)
     duration = meta["frames"] / meta["fps"]
@@ -153,10 +180,11 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
     timings.update(detail_calls=0, detail_load_s=0.0, detail_analysis_s=0.0, detail_inference_s=0.0)
     if plan:
         t0 = time.perf_counter()
-        if args.detail_backend == "sam3":
+        if args.detail_backend == "yoloe":
+            detector = YoloEObjects(args.yoloe_model, device=device)
+        elif args.detail_backend == "sam3":
             detector = Sam3(args.sam_model, device=device)
         else:
-            from worker.highlight.objects import YoloObjects
             detector = YoloObjects(args.object_model, device=device)
         t1 = time.perf_counter()
         details = analyze_details(args.video, poses, moments, plan, detector, args.detail_prompts,
@@ -168,6 +196,27 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
             timings.update(sam_calls=detector.calls, sam_inference_s=detector.inference_s,
                            sam_load_s=timings["detail_load_s"], sam_analysis_s=timings["detail_analysis_s"],
                            sam_actual_device=str(parameter.device), sam_dtype=str(parameter.dtype))
+
+    shuttle_evidence_name = None
+    shuttle_summary = None
+    if args.shuttle_model is not None:
+        from worker.highlight.shuttle import track_video_shuttle
+        print(f"stage TrackNetV3 shuttle on {device}: {args.shuttle_model}", flush=True)
+        t0 = time.perf_counter()
+        shuttle_result = track_video_shuttle(
+            args.video,
+            args.shuttle_model,
+            device=device,
+            court_path=args.court,
+            stride=args.shuttle_stride,
+        )
+        shuttle_path = args.out_dir / f"{args.video.stem}_shuttle.json"
+        shuttle_path.write_text(json.dumps(shuttle_result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        shuttle_evidence_name = shuttle_path.name
+        shuttle_summary = shuttle_result["summary"]
+        timings["shuttle_stage_s"] = time.perf_counter() - t0
+        timings["shuttle_inference_s"] = shuttle_result["timing"]["inference_s"]
+
     windows = []
     for i, (moment, evidence) in enumerate(zip(moments, details)):
         window = asdict(moment.window)
@@ -187,19 +236,23 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
         "settings": {"model": args.model, "input_width": input_width, "pose_stride": stride,
                      "pose_target_fps": args.pose_fps if args.stride is None else None,
                      "pose_actual_fps": court.fps / stride, "detail_backend": args.detail_backend,
+                     "yoloe_model": str(args.yoloe_model) if args.detail_backend == "yoloe" else None,
                      "sam_model": str(args.sam_model) if args.detail_backend == "sam3" else None,
                      "object_model": str(args.object_model) if args.object_model is not None else None,
-                     "detail_prompts": args.detail_prompts if args.detail_backend == "sam3" else [],
+                     "shuttle_model": str(args.shuttle_model) if args.shuttle_model is not None else None,
+                     "detail_prompts": args.detail_prompts if args.detail_backend in {"yoloe", "sam3"} else [],
                      "detail_keyframes": args.detail_keyframes, "max_detail_calls": args.max_detail_calls,
                      "max_highlights": args.max_highlights, "highlight_budget_s": args.highlight_budget,
                      "event_threshold": args.event_threshold, "pre_s": args.pre_seconds, "post_s": args.post_seconds},
         "selection": selection, "detail_plan": [{"moment_index": i, "frame_index": frame} for i, frame in plan],
+        "shuttle_evidence": shuttle_evidence_name,
+        "shuttle_summary": shuttle_summary,
         "limitations": ["Pose motion candidates are not validated smash, winner, hit, or complete-rally labels.",
                         "A missed racket/shuttle detection does not discard a pose candidate.",
                         "No automatic target-court identification; inspect the court preview and supply --court if needed.",
                         "Tiny shuttle detection and the lower pose resolution require accuracy validation."],
         "windows": windows,
     }
-    path = args.out_dir / f"{args.video.stem}_highlights.json"
-    path.write_text(json.dumps(result, indent=2, allow_nan=False))
-    print(f"saved {path}; total {timings['total_before_json_s']:.2f} s; detail calls {timings['detail_calls']}", flush=True)
+    json_path = args.out_dir / f"{args.video.stem}_highlights.json"
+    json_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    print(f"saved {json_path}")

@@ -47,6 +47,19 @@ class WorkerConfig:
     detail_backend: str
     pose_model: Path
     sam_model: Path
+    yoloe_model: Path | None = None
+    shuttle_model: Path | None = None
+    shuttle_stride: int = 1
+    enable_audio: bool = True
+    pose_batch_size: int = 0
+    pose_tensorrt: bool = False
+    video_encoder: str = "libx264"
+    vlm_api_url: str | None = None
+    vlm_model: str | None = None
+    vlm_api_key: str | None = None
+    vlm_top_k: int = 12
+    vlm_keyframes: int = 4
+    vlm_weight: float = 0.5
     worker_target: str = "local"
     input_par_url: str | None = None
     youtube_url: str | None = None
@@ -149,9 +162,34 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser.add_argument("--sport", default=environ.get("SPORT", "badminton"), choices=["badminton"])
     parser.add_argument("--device", default=environ.get("DEVICE", "cuda:0"))
     parser.add_argument("--video-name", default=environ.get("VIDEO_NAME", "input.mp4"))
-    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", "sam3"), choices=["sam3", "none"])
+    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", "yoloe"), choices=["yoloe", "sam3", "none"])
     parser.add_argument("--pose-model", type=Path, default=Path(environ.get("POSE_MODEL", str(models_dir / "yolo11s-pose.pt"))))
+    parser.add_argument("--yoloe-model", type=Path, default=Path(environ.get("YOLOE_MODEL", str(models_dir / "yoloe-11s-seg.pt"))))
     parser.add_argument("--sam-model", type=Path, default=Path(environ.get("SAM_MODEL", str(models_dir / "sam3.pt"))))
+    parser.add_argument("--shuttle-model", type=Path, default=Path(environ["SHUTTLE_MODEL"]) if environ.get("SHUTTLE_MODEL") else None)
+    parser.add_argument("--shuttle-stride", type=int, default=_env_int(environ, "SHUTTLE_STRIDE", 1))
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        default=environ.get("ENABLE_AUDIO", "true").strip().lower() in {"0", "false", "no"},
+    )
+    parser.add_argument("--pose-batch-size", type=int, default=_env_int(environ, "POSE_BATCH_SIZE", 0))
+    parser.add_argument(
+        "--pose-tensorrt",
+        action="store_true",
+        default=environ.get("POSE_TENSORRT", "").strip().lower() in {"1", "true", "yes"},
+    )
+    parser.add_argument(
+        "--video-encoder",
+        default=environ.get("VIDEO_ENCODER", "libx264"),
+        choices=["libx264", "h264_nvenc", "h264_videotoolbox"],
+    )
+    parser.add_argument("--vlm-api-url", default=environ.get("VLM_API_URL") or None)
+    parser.add_argument("--vlm-model", default=environ.get("VLM_MODEL") or None)
+    parser.add_argument("--vlm-api-key", default=environ.get("VLM_API_KEY") or None)
+    parser.add_argument("--vlm-top-k", type=int, default=_env_int(environ, "VLM_TOP_K", 12))
+    parser.add_argument("--vlm-keyframes", type=int, default=_env_int(environ, "VLM_KEYFRAMES", 4))
+    parser.add_argument("--vlm-weight", type=float, default=_env_float(environ, "VLM_WEIGHT", 0.5))
 
     parser.add_argument("--input-par-url", default=environ.get("INPUT_PAR_URL") or None)
     parser.add_argument("--youtube-url", default=environ.get("YOUTUBE_URL") or None)
@@ -216,6 +254,14 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         raise ValueError("--input-width must be a positive multiple of 32")
     if args.detect_max_highlights < 0 or args.max_detail_calls < 0 or args.detect_highlight_budget < 0:
         raise ValueError("Detection counts and budgets must be nonnegative")
+    if args.shuttle_stride < 1 or args.pose_batch_size < 0:
+        raise ValueError("--shuttle-stride must be positive and --pose-batch-size nonnegative")
+    if bool(args.vlm_api_url) != bool(args.vlm_model):
+        raise ValueError("Specify both --vlm-api-url (VLM_API_URL) and --vlm-model (VLM_MODEL) together")
+    if not 1 <= args.vlm_top_k <= 30 or not 1 <= args.vlm_keyframes <= 6:
+        raise ValueError("--vlm-top-k must be in [1, 30] and --vlm-keyframes in [1, 6]")
+    if not math.isfinite(args.vlm_weight) or not 0.0 <= args.vlm_weight <= 1.0:
+        raise ValueError("--vlm-weight must be in [0, 1]")
 
     court_config = _load_court_from_inputs(
         court_file=args.court_file,
@@ -239,7 +285,20 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         video_name=video_name,
         detail_backend=args.detail_backend,
         pose_model=args.pose_model,
+        yoloe_model=args.yoloe_model,
         sam_model=args.sam_model,
+        shuttle_model=args.shuttle_model,
+        shuttle_stride=args.shuttle_stride,
+        enable_audio=not args.no_audio,
+        pose_batch_size=args.pose_batch_size,
+        pose_tensorrt=args.pose_tensorrt,
+        video_encoder=args.video_encoder,
+        vlm_api_url=args.vlm_api_url,
+        vlm_model=args.vlm_model,
+        vlm_api_key=args.vlm_api_key,
+        vlm_top_k=args.vlm_top_k,
+        vlm_keyframes=args.vlm_keyframes,
+        vlm_weight=args.vlm_weight,
         input_par_url=args.input_par_url,
         youtube_url=youtube_url,
         result_par_url=args.result_par_url,
@@ -271,13 +330,18 @@ def require_local_checkpoints(config: WorkerConfig) -> None:
     if not config.pose_model.is_file():
         raise FileNotFoundError(f"Pose checkpoint not found: {config.pose_model}")
     details_enabled = (
-        config.detail_backend == "sam3"
-        and config.max_detail_calls > 0
+        config.max_detail_calls > 0
         and config.detect_max_highlights > 0
         and config.detect_highlight_budget > 0
     )
-    if details_enabled and not config.sam_model.is_file():
+    if config.detail_backend == "yoloe" and details_enabled:
+        yoloe_path = config.yoloe_model or (config.pose_model.parent / "yoloe-11s-seg.pt")
+        if not yoloe_path.is_file():
+            raise FileNotFoundError(f"YOLOE checkpoint not found: {yoloe_path}")
+    if config.detail_backend == "sam3" and details_enabled and not config.sam_model.is_file():
         raise FileNotFoundError(f"SAM 3 checkpoint not found: {config.sam_model}")
+    if config.shuttle_model is not None and not config.shuttle_model.is_file():
+        raise FileNotFoundError(f"TrackNetV3 shuttle checkpoint not found: {config.shuttle_model}")
 
 
 def build_detect_command(
@@ -288,7 +352,7 @@ def build_detect_command(
     detect_dir: Path,
     python_executable: str | None = None,
 ) -> list[str]:
-    """Construct the `worker.highlight.detect` command for badminton pose + optional SAM3 extraction."""
+    """Construct the `worker.highlight.detect` command for badminton pose + detail + optional TrackNetV3."""
     py = python_executable or sys.executable
     cmd = [
         py, "-m", "worker.highlight.detect",
@@ -307,8 +371,17 @@ def build_detect_command(
         "--no-clips",
         "--no-overlay",
     ]
-    if config.detail_backend == "sam3":
+    if config.pose_batch_size > 0:
+        cmd.extend(["--batch-size", str(config.pose_batch_size)])
+    if config.pose_tensorrt:
+        cmd.append("--tensorrt")
+    if config.detail_backend == "yoloe":
+        yoloe_path = config.yoloe_model or (config.pose_model.parent / "yoloe-11s-seg.pt")
+        cmd.extend(["--yoloe-model", str(yoloe_path)])
+    elif config.detail_backend == "sam3":
         cmd.extend(["--sam-model", str(config.sam_model)])
+    if config.shuttle_model is not None:
+        cmd.extend(["--shuttle-model", str(config.shuttle_model), "--shuttle-stride", str(config.shuttle_stride)])
     return cmd
 
 
@@ -326,6 +399,7 @@ def build_plays_command(
     stem = video_path.stem
     poses_path = detect_dir / f"{stem}_poses.npz"
     highlights_path = detect_dir / f"{stem}_highlights.json"
+    shuttle_path = detect_dir / f"{stem}_shuttle.json"
     cmd = [
         py, "-m", "worker.highlight.plays",
         str(video_path),
@@ -341,8 +415,23 @@ def build_plays_command(
         "--out-dir", str(plays_dir),
         "--reel",
     ]
-    if config.detail_backend == "sam3" and highlights_path.is_file():
+    if config.detail_backend in {"yoloe", "sam3"} and highlights_path.is_file():
         cmd.extend(["--sam-evidence", str(highlights_path)])
+    if shuttle_path.is_file():
+        cmd.extend(["--shuttle-evidence", str(shuttle_path)])
+    if not config.enable_audio:
+        cmd.append("--no-audio")
+    if config.video_encoder != "libx264":
+        cmd.extend(["--video-encoder", config.video_encoder])
+    if config.vlm_api_url and config.vlm_model:
+        # API key stays in VLM_API_KEY env var rather than CLI argv so logs never expose it.
+        cmd.extend([
+            "--vlm-api-url", config.vlm_api_url,
+            "--vlm-model", config.vlm_model,
+            "--vlm-top-k", str(config.vlm_top_k),
+            "--vlm-keyframes", str(config.vlm_keyframes),
+            "--vlm-weight", str(config.vlm_weight),
+        ])
     return cmd
 
 
@@ -425,7 +514,17 @@ def run_job(
             detect_dir=detect_dir,
             plays_dir=plays_dir,
         )
-        command_runner(plays_cmd)
+        prev_vlm_key = os.environ.get("VLM_API_KEY")
+        if config.vlm_api_key is not None:
+            os.environ["VLM_API_KEY"] = config.vlm_api_key
+        try:
+            command_runner(plays_cmd)
+        finally:
+            if config.vlm_api_key is not None:
+                if prev_vlm_key is None:
+                    os.environ.pop("VLM_API_KEY", None)
+                else:
+                    os.environ["VLM_API_KEY"] = prev_vlm_key
         timings["plays_stage_s"] = time.perf_counter() - t0
 
         t0 = time.perf_counter()

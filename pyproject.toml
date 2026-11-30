@@ -30,6 +30,8 @@ highlight-fusion = "worker.highlight.fusion:main"
 highlight-fusion-review = "worker.highlight.fusion_review:main"
 highlight-discover = "worker.highlight.discovery:main"
 highlight-model-import = "worker.highlight.model_evidence:main"
+highlight-shuttle = "worker.highlight.shuttle:main"
+highlight-audio = "worker.highlight.audio:main"
 
 [tool.uv.build-backend]
 module-name = "worker"

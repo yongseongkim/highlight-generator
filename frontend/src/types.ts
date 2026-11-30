@@ -66,7 +66,7 @@ export interface JobRecord {
   source_youtube_url: string | null;
   video_name: string;
   sport: string;
-  detail_backend: "sam3" | "none";
+  detail_backend: "yoloe" | "sam3" | "none";
   requested_target: WorkerTargetOption;
   assigned_target: string | null;
   assigned_worker_id: string | null;
@@ -87,7 +87,7 @@ export interface CreateJobPayload {
   video_name?: string;
   youtube_url?: string;
   sport?: "badminton";
-  detail_backend: "sam3" | "none";
+  detail_backend: "yoloe" | "sam3" | "none";
   target: WorkerTargetOption;
 }
 

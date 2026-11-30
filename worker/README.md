@@ -6,14 +6,14 @@
 
 | 경로 | 역할 |
 | --- | --- |
-| `worker/highlight/` | 핵심 분석 엔진(`video.py`, `pose.py`, `extract_pose.py`, `court.py`, `court_geometry.py`, `motion.py`, `game_units.py`, `plays.py`, `patterns.py`, `badminton.py`, `detect.py`, `sam.py`, `discovery*.py`, `fusion*.py`, `model_mix.py`) |
+| `worker/highlight/` | 핵심 분석 엔진(`video.py`, `pose.py`, `extract_pose.py`, `court.py`, `court_geometry.py`, `motion.py`, `game_units.py`, `plays.py`, `patterns.py`, `badminton.py`, `detect.py`, `objects.py`, `sam.py`, `shuttle.py`, `audio.py`, `vlm_rerank.py`, `discovery*.py`, `fusion*.py`, `model_mix.py`) |
 | `worker/run_job.py` | 단일 작업 진입점(PAR URL · YouTube URL · 로컬 파일 → `highlight-detect` → `highlight-plays --motion-seeds --reel` → `result.tar`) |
 | `worker/youtube.py` | 안전한 YouTube 다운로드(`yt-dlp` 또는 `uvx yt-dlp` + 번들 `ffmpeg`; T4·L4·RTX 호환 비-AV1 1080p 이하 MP4 기본 선택) |
 | `worker/par_io.py` | 1 MiB 스트리밍 HTTP `GET`/`PUT`, 일시 오류 재시도, PAR 토큰 로그 마스킹 |
 | `worker/packaging.py` | GPU 기동 전 `court.json` 볼록성·면적 검증, 파일별 SHA-256 `worker_manifest.json` 및 비압축 `result.tar` 패키징 |
 | `worker/dispatch.py` | 실행 대상(`windows` · `gcp` · `tencent` · `local`)별 디스패처와 `auto` 우선순위 폴백 라우터(`WorkerRouter`) |
 | `worker/poll_agent.py` | 집 Windows PC(NAT 뒤)에서 `backend/`로 Outbound HTTPS 폴링해 작업을 가져와 처리하는 상주 에이전트 |
-| `worker/Dockerfile` | CUDA 12.8 + `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` + `yt-dlp`/`ffmpeg` + `yolo11s-pose.pt`·`sam3.pt` 사전 베이킹 이미지 |
+| `worker/Dockerfile` | CUDA 12.8 + `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` + `yt-dlp`/`ffmpeg` + `yolo11s-pose.pt`·`yoloe-11s-seg.pt`(선택 `tracknetv3.pt`·`sam3.pt`) 사전 베이킹 이미지 |
 
 ---
 
@@ -28,12 +28,14 @@
 # 저장소 루트에서 의존성 설치
 uv sync --frozen
 
-# SAM 3 가중치 준비 (Hugging Face facebook/sam3 접근 승인 필요)
-uvx --from huggingface_hub hf auth login
-uvx --from huggingface_hub hf download facebook/sam3 sam3.pt --local-dir models
+# 기본 가중치 준비:
+# - yolo11s-pose.pt: 최초 실행 시 models/로 자동 다운로드
+# - yoloe-11s-seg.pt: 기본 오픈 어휘 상세 검출기 (models/yoloe-11s-seg.pt)
+# - tracknetv3.pt (선택): MIT 공식 TrackNetV3 배드민턴 셔틀 추적 체크포인트
+# - sam3.pt (선택 비교용, Hugging Face facebook/sam3 접근 승인 필요):
+#   uvx --from huggingface_hub hf auth login
+#   uvx --from huggingface_hub hf download facebook/sam3 sam3.pt --local-dir models
 ```
-
-YOLO 포즈 가중치(`yolo11s-pose.pt`)는 처음 실행할 때 `models/`로 자동 다운로드합니다.
 
 ---
 
@@ -142,7 +144,13 @@ uv run highlight-fusion data/game.mp4 --sport badminton --court court.json \
 | `OUTPUT_TAR` / `OUTPUT_DIR` | `--output-tar` / `--output-dir` | — | 로컬 결과 저장 경로 |
 | `COURT_JSON_B64` / `COURT_JSON` / `COURT_FILE` | `--court-json-b64` / `--court-json` / `--court-file` | — | 코트 경계 설정(셋 중 하나 필수) |
 | `DEVICE` | `--device` | `cuda:0` | 추론 장치(`cuda:0`, `mps`; CPU 자동 전환 없음) |
-| `DETAIL_BACKEND` | `--detail-backend` | `sam3` | 상세 검출기(`sam3` 또는 `none`) |
+| `DETAIL_BACKEND` | `--detail-backend` | `yoloe` | 상세 검출기(`yoloe`, `sam3`, `none`) |
+| `YOLOE_MODEL` | `--yoloe-model` | `models/yoloe-11s-seg.pt` | 기본 오픈 어휘 검출기 YOLOE 체크포인트 |
+| `SHUTTLE_MODEL` | `--shuttle-model` | — | 선택 TrackNetV3 `.pt` 가중치(지정 시 연속 셔틀 궤적·타구·네트 왕복·랠리 보정 실행) |
+| `ENABLE_AUDIO` | `--no-audio` | `true` | CPU 오디오 DSP(타구음 피크·랠리 템포·환호/박수) 자동 분석 여부 |
+| `POSE_BATCH_SIZE` / `POSE_TENSORRT` | `--pose-batch-size` / `--pose-tensorrt` | `0`(CUDA 16·MPS 1) / `false` | YOLO11-pose GPU 배치 크기 및 CUDA FP16 TensorRT 엔진 활성화 |
+| `VIDEO_ENCODER` | `--video-encoder` | `libx264` | 클립 H.264 인코더(`libx264`, `h264_nvenc`, `h264_videotoolbox`) |
+| `VLM_API_URL` / `VLM_MODEL` / `VLM_API_KEY` | `--vlm-api-url` / `--vlm-model` | — | 선택 OpenAI 호환 Vision API 상위 후보 리랭커(Gemini · OpenAI · 로컬 Ollama/vLLM `Qwen3-VL` 지원; API 키는 환경 변수로만 전달) |
 | `YTDLP_BIN` / `YTDLP_COOKIES_FILE` | `--ytdlp-bin` / `--ytdlp-cookies-file` | 자동 탐색 | `yt-dlp` 실행 파일(`PATH` 없으면 `uvx yt-dlp` 사용)과 쿠키 파일 |
 
 ### `result.tar` 내부 구조
@@ -151,7 +159,10 @@ uv run highlight-fusion data/game.mp4 --sport badminton --court court.json \
 worker_manifest.json          # 작업 메타데이터, 단계별 소요 시간, 파일별 SHA-256
 court.json                    # 실제 적용한 코트 경계
 detect/<stem>_poses.npz       # 재사용 가능한 포즈 캐시
-detect/<stem>_highlights.json # 포즈·SAM 후보 관측
+detect/<stem>_highlights.json # 포즈·YOLOE/SAM 3 후보 관측
+detect/<stem>_shuttle.json    # TrackNetV3 셔틀 궤적·타구·랠리 후보 (선택)
+plays/<stem>_audio.json       # CPU 오디오 타구음·랠리 템포·환호 분석 (기본 활성)
+plays/vlm_review.json         # Vision API 상위 후보 리랭킹·필터 근거 (선택)
 plays/<stem>_plays.mp4        # 하이라이트 합본 (선택 구간이 1개 이상일 때)
 plays/<stem>_play1_*.mp4      # 개별 하이라이트 클립
 plays/<stem>_plays.json       # 선택 구간과 경계 근거
@@ -179,7 +190,7 @@ uv run python -m worker.poll_agent \
 
 ### Docker 이미지 빌드와 푸시 (GCP · Tencent 공용)
 
-`models/yolo11s-pose.pt`와 `models/sam3.pt`를 준비한 뒤 저장소 루트에서 실행합니다.
+`models/yolo11s-pose.pt`와 `models/yoloe-11s-seg.pt`를 준비한 뒤 저장소 루트에서 실행합니다(선택적으로 `models/tracknetv3.pt`와 `models/sam3.pt`가 있으면 함께 포함됩니다).
 `.dockerignore`는 allowlist 방식으로 시크릿·원본 영상·`outputs/`가 이미지에 들어가지 않게 차단합니다.
 
 ```sh

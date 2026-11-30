@@ -46,7 +46,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--stride", type=int, help="pose extraction stride (default: 3; badminton uses --pose-fps)")
     parser.add_argument("--input-width", type=int, help="pose model input width, multiple of 32 (default: 1920; badminton: 1280)")
     parser.add_argument("--conf", type=float, default=0.25, help="minimum person confidence (default: 0.25)")
-    parser.add_argument("--model", default="yolo11s-pose.pt", help="YOLO pose weights (default: yolo11s-pose.pt)")
+    parser.add_argument("--model", default="yolo11s-pose.pt", help="YOLO pose weights (.pt or TensorRT .engine; default: yolo11s-pose.pt)")
+    parser.add_argument("--batch-size", type=int, default=0, help="GPU pose batch size (default: 0 -> 16 on CUDA, 1 on MPS)")
+    parser.add_argument("--tensorrt", action="store_true", help="CUDA only: export/reuse a dynamic-batch FP16 TensorRT pose engine")
     parser.add_argument("--device", help="inference GPU, e.g. mps or cuda:0 (default: auto)")
     parser.add_argument("--sam-model", type=Path, default=extract_pose.MODELS_DIR / "sam3.pt")
     parser.add_argument("--redo-pose", action="store_true", help="re-run pose extraction even if saved poses match")
@@ -62,6 +64,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--input-width must be a positive multiple of 32")
     if not math.isfinite(args.conf) or not 0 < args.conf <= 1:
         parser.error("--conf must be in (0, 1]")
+    if args.batch_size < 0:
+        parser.error("--batch-size must be nonnegative")
     if args.sport == "badminton":
         validate_badminton(args, parser)
         run_badminton(args, cut_clip, _poses_match)
@@ -79,10 +83,15 @@ def main(argv: list[str] | None = None) -> None:
     reused_pose = not args.redo_pose and _poses_match(poses_path, args.stride, args.model, args.video, args.input_width, args.conf)
     if not reused_pose:
         print(f"stage YOLO pose on {device}", flush=True)
-        extract_pose.main(
-            [str(args.video), "--out-dir", str(args.out_dir), "--stride", str(args.stride), "--model", args.model,
-             "--input-width", str(args.input_width), "--conf", str(args.conf), "--device", device, "--no-overlay"]
-        )
+        pose_argv = [
+            str(args.video), "--out-dir", str(args.out_dir), "--stride", str(args.stride), "--model", args.model,
+            "--input-width", str(args.input_width), "--conf", str(args.conf), "--device", device, "--no-overlay",
+        ]
+        if args.batch_size > 0:
+            pose_argv.extend(["--batch-size", str(args.batch_size)])
+        if args.tensorrt:
+            pose_argv.append("--tensorrt")
+        extract_pose.main(pose_argv)
     poses, meta = load_poses(poses_path)
     timings.update(pose_reused=reused_pose, pose_stage_s=time.perf_counter() - started)
 
