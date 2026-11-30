@@ -99,11 +99,26 @@ def _preview(video: Path, action: Action, poses: dict, destination: Path) -> np.
     return image
 
 
-def _cut_review_clip(video: Path, start_s: float, end_s: float, destination: Path) -> None:
+def _cut_review_clip(
+    video: Path,
+    start_s: float,
+    end_s: float,
+    destination: Path,
+    *,
+    video_encoder: str = "libx264",
+) -> None:
     """Transcoding discards pre-seek keyframe context; make review clips 720p30."""
+    if video_encoder == "h264_nvenc":
+        enc_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]
+    elif video_encoder == "h264_videotoolbox":
+        enc_args = ["-c:v", "h264_videotoolbox", "-q:v", "65"]
+    elif video_encoder == "libx264":
+        enc_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"]
+    else:
+        raise ValueError(f"Unsupported video_encoder: {video_encoder!r}")
     subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", f"{start_s:.6f}",
                     "-i", str(video), "-t", f"{end_s - start_s:.6f}", "-map", "0:v:0", "-map", "0:a?",
-                    "-vf", "scale=1280:-2,fps=30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                    "-vf", "scale=1280:-2,fps=30", *enc_args,
                     "-c:a", "aac", "-movflags", "+faststart", str(destination)], check=True)
 
 

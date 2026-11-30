@@ -47,7 +47,7 @@ export function NewJobWizard({
   const [title, setTitle] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [youtubeUrl, setYoutubeUrl] = useState("");
-  const [detailBackend, setDetailBackend] = useState<"sam3" | "none">("sam3");
+  const [detailBackend, setDetailBackend] = useState<"yoloe" | "sam3" | "none">("yoloe");
   const [target, setTarget] = useState<WorkerTargetOption>(me.default_target);
 
   // Advanced highlight-plays parameters
@@ -285,10 +285,11 @@ export function NewJobWizard({
               <span>객체 상세 분석</span>
               <select
                 value={detailBackend}
-                onChange={(e) => setDetailBackend(e.target.value as "sam3" | "none")}
+                onChange={(e) => setDetailBackend(e.target.value as "yoloe" | "sam3" | "none")}
               >
-                <option value="sam3">YOLO11 포즈 + SAM 3 (라켓·셔틀 보조)</option>
-                <option value="none">YOLO11 포즈만 사용 (빠름)</option>
+                <option value="yoloe">YOLO11 포즈 + YOLOE (권장 · 빠른 라켓·셔틀 보조)</option>
+                <option value="sam3">YOLO11 포즈 + SAM 3 (정밀 비교용)</option>
+                <option value="none">YOLO11 포즈만 사용 (가장 빠름)</option>
               </select>
             </label>
 

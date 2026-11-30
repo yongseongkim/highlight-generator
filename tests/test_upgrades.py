@@ -1,0 +1,511 @@
+"""Unit tests for TrackNetV3 shuttle tracking, audio DSP, YOLOE, batched pose, and VLM reranking."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import torch
+
+from worker.dispatch import WorkerJobSpec
+from worker.highlight.audio import analyze_audio_waveform, audio_features_for_interval
+from worker.highlight.extract_pose import _iter_batches
+from worker.highlight.game_units import GameUnit, SportEvent, refine_motion_units_with_shuttle, score_units, select_units
+from worker.highlight.model_evidence import validate_stream
+from worker.highlight.objects import YoloEObjects, require_yoloe_weights
+from worker.highlight.pose import PoseDetector, default_pose_batch_size, export_pose_tensorrt
+from worker.highlight.shuttle import (
+    ShuttlePoint,
+    TrackNetV3Net,
+    count_net_crossings,
+    detect_shuttle_hits,
+    detect_shuttle_rallies,
+    extract_heatmap_peak,
+    infer_tracknet_dims,
+    interpolate_short_gaps,
+    shuttle_features_for_interval,
+    to_model_evidence_stream,
+)
+from worker.highlight.video import Frame
+from worker.highlight.vlm_rerank import (
+    VlmConfig,
+    rerank_candidates_with_vlm,
+    sample_candidate_times,
+    validate_vlm_api_url,
+    validate_vlm_decision,
+)
+from worker.packaging import collect_output_files
+from worker.run_job import build_detect_command, build_plays_command, parse_config, require_local_checkpoints
+
+VALID_COURT = {
+    "normalized": True,
+    "polygon": [[0.2, 0.2], [0.8, 0.2], [0.85, 0.9], [0.15, 0.9]],
+    "net": [[0.2, 0.55], [0.8, 0.55]],
+}
+
+
+class TrackNetV3Tests(unittest.TestCase):
+    def test_tracknet_architecture_shapes_and_checkpoint_dim_inference(self):
+        net_concat = TrackNetV3Net(in_dim=27, out_dim=8)
+        x = torch.zeros((1, 27, 64, 64), dtype=torch.float32)
+        with torch.inference_mode():
+            y = net_concat(x)
+        self.assertEqual(tuple(y.shape), (1, 8, 64, 64))
+        self.assertGreaterEqual(float(y.min()), 0.0)
+        self.assertLessEqual(float(y.max()), 1.0)
+
+        ddp_sd = {f"module.{k}": v for k, v in net_concat.state_dict().items()}
+        from worker.highlight.shuttle import _extract_state_dict
+        in_dim, seq_len, bg_mode = infer_tracknet_dims(_extract_state_dict({"model": ddp_sd}))
+        self.assertEqual((in_dim, seq_len, bg_mode), (27, 8, "concat"))
+
+        net_plain = TrackNetV3Net(in_dim=24, out_dim=8)
+        self.assertEqual(infer_tracknet_dims(net_plain.state_dict()), (24, 8, ""))
+
+    def test_heatmap_peak_decoding_and_gap_interpolation_separation(self):
+        hm = np.zeros((288, 512), dtype=np.float32)
+        hm[143:146, 255:258] = 0.92
+        found, x, y, conf = extract_heatmap_peak(hm, src_width=1920, src_height=1080, threshold=0.5)
+        self.assertTrue(found)
+        self.assertAlmostEqual(x, 961.875, delta=4.0)
+        self.assertAlmostEqual(y, 541.875, delta=4.0)
+        self.assertAlmostEqual(conf, 0.92, places=2)
+
+        noise = np.full((288, 512), 0.1, dtype=np.float32)
+        found_noise, _, _, _ = extract_heatmap_peak(noise, src_width=1920, src_height=1080, threshold=0.5)
+        self.assertFalse(found_noise)
+
+        pts = [
+            ShuttlePoint(0, 0.0, 100.0, 200.0, 1, 0.9, "observed"),
+            ShuttlePoint(3, 0.1, 160.0, 230.0, 1, 0.85, "observed"),
+            ShuttlePoint(20, 0.67, 400.0, 300.0, 1, 0.9, "observed"),
+        ]
+        filled = interpolate_short_gaps(pts, max_gap_frames=4, fps=30.0)
+        observed = [p for p in filled if p.observation_kind == "observed"]
+        interp = [p for p in filled if p.observation_kind == "interpolated"]
+        self.assertEqual(len(observed), 3)
+        self.assertEqual([p.frame_index for p in interp], [1, 2])
+        self.assertAlmostEqual(interp[0].x, 120.0, places=2)
+
+    def test_hits_net_crossings_rallies_ignore_static_shuttles_and_interpolations(self):
+        # Simulate a real rally oscillating across y=540 net with sharp reversals + a static floor shuttle.
+        points: list[ShuttlePoint] = []
+        # Static spare shuttle sitting at (50, 950) during t=0..2s
+        for i in range(20):
+            points.append(ShuttlePoint(i, i * 0.1, 50.0 + (i % 2), 950.0, 1, 0.9, "observed"))
+        # Active rally during t=5.0..9.2s oscillating between y=250 and y=850 across net y=540
+        rally_coords = [
+            (5.0, 800, 820), (5.2, 820, 620), (5.4, 840, 420), (5.6, 860, 240),  # crossing 1
+            (5.75, 860, 280), (5.9, 850, 560), (6.05, 840, 840),                 # hit + smash crossing 2
+            (6.25, 820, 760), (6.5, 800, 460), (6.75, 780, 220),                 # hit + crossing 3
+            (7.0, 790, 420), (7.2, 800, 780),                                    # hit + crossing 4
+        ]
+        for idx, (t, x, y) in enumerate(rally_coords, start=150):
+            points.append(ShuttlePoint(idx, t, float(x), float(y), 1, 0.92, "observed"))
+        # Add an interpolated sharp fake turn at t=15s — must NOT produce a hit or rally!
+        points.extend([
+            ShuttlePoint(450, 15.0, 100.0, 100.0, 1, 0.5, "interpolated"),
+            ShuttlePoint(451, 15.1, 500.0, 900.0, 1, 0.5, "interpolated"),
+            ShuttlePoint(452, 15.2, 100.0, 100.0, 1, 0.5, "interpolated"),
+        ])
+
+        net = [[300.0, 540.0], [1600.0, 540.0]]
+        hits, rallies = detect_shuttle_rallies(points, duration_s=20.0, width=1920, height=1080, net_segment=net)
+        self.assertGreaterEqual(len(hits), 2)
+        self.assertTrue(all(4.5 <= h.time_s <= 8.0 for h in hits))
+        self.assertEqual(len(rallies), 1)
+        rally = rallies[0]
+        self.assertFalse(rally.verified)
+        self.assertGreaterEqual(rally.net_crossings, 3)
+        self.assertGreaterEqual(rally.hit_count, 2)
+
+        analysis = {
+            "width": 1920,
+            "height": 1080,
+            "net": net,
+            "points": [p.__dict__ for p in points],
+            "hits": [h.__dict__ for h in hits],
+            "rallies": [r.__dict__ for r in rallies],
+        }
+        feats = shuttle_features_for_interval(analysis, 4.5, 8.0)
+        self.assertGreater(feats["shuttle_score"], 0.4)
+        self.assertGreaterEqual(feats["shuttle_net_crossings"], 3)
+
+        # Verify refine_motion_units_with_shuttle snaps overlapping motion unit and adds missed rally.
+        motion_unit = GameUnit(
+            sport="badminton", unit_type="motion_candidate",
+            play_start_s=5.5, play_end_s=6.5, start_s=5.5, end_s=6.5,
+            start_reason="motion_lull", end_reason="motion_lull",
+            start_verified=False, end_verified=False, court_id="main",
+            events=[], features={"motion_seed_score": 0.6},
+        )
+        analysis["rallies"].append({
+            "start_s": 12.0, "end_s": 15.5, "start_frame": 360, "end_frame": 465,
+            "hit_count": 4, "smash_candidate_count": 1, "net_crossings": 3,
+            "observed_points": 20, "interpolated_points": 0, "peak_speed_px_s": 900.0,
+            "path_length_px": 1500.0, "verified": False,
+        })
+        refined = refine_motion_units_with_shuttle([motion_unit], analysis, duration_s=20.0)
+        self.assertEqual(len(refined), 2)
+        self.assertAlmostEqual(refined[0].play_start_s, 5.0, places=2)
+        self.assertAlmostEqual(refined[0].play_end_s, 7.2, places=2)
+        self.assertEqual(refined[0].boundary_status, "estimated")
+        self.assertTrue(refined[1].features.get("shuttle_only_candidate"))
+        self.assertEqual(refined[1].boundary_status, "estimated")
+
+        # Validate model_evidence stream export schema compatibility.
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "game.mp4"
+            video.write_bytes(b"video")
+            analysis["video"] = str(video)
+            analysis["checkpoint"] = str(Path(td) / "tracknetv3.pt")
+            stream = to_model_evidence_stream(analysis, video)
+            meta = {"video": str(video), "width": 1920, "height": 1080, "fps": 30.0, "frames": 600}
+            validate_stream(stream, meta)
+
+
+class AudioAnalysisTests(unittest.TestCase):
+    def test_detects_hit_transients_rally_burst_and_post_rally_cheer(self):
+        sr = 16000
+        duration_s = 12.0
+        n = int(sr * duration_s)
+        rng = np.random.default_rng(42)
+        wave = rng.normal(0.0, 0.005, size=n).astype(np.float32)
+
+        # Inject 5 crisp shuttle strikes (3.2 kHz exponential decay burst) during t=2.0..5.2s
+        hit_times = [2.0, 2.8, 3.5, 4.3, 5.0]
+        for idx, t_hit in enumerate(hit_times):
+            start = int(t_hit * sr)
+            burst_len = int(0.035 * sr)
+            t = np.arange(burst_len, dtype=np.float32) / sr
+            amp = 0.65 if idx == 4 else 0.25  # loud smash on final strike
+            env = np.exp(-t / 0.008)
+            wave[start : start + burst_len] += amp * env * np.sin(2 * np.pi * 3200.0 * t)
+
+        # Inject sustained post-rally cheer/applause (bandpass-like sum of mid frequencies) at t=5.8..7.6s
+        c_start, c_end = int(5.8 * sr), int(7.6 * sr)
+        t_c = np.arange(c_end - c_start, dtype=np.float32) / sr
+        cheer = 0.08 * (
+            np.sin(2 * np.pi * 800.0 * t_c)
+            + np.sin(2 * np.pi * 1350.0 * t_c)
+            + 0.6 * rng.normal(0.0, 1.0, size=len(t_c))
+        )
+        wave[c_start:c_end] += cheer.astype(np.float32)
+
+        analysis = analyze_audio_waveform(wave, sample_rate=sr)
+        self.assertTrue(analysis["has_audio"])
+        self.assertGreaterEqual(analysis["summary"]["hit_count"], 4)
+        self.assertGreaterEqual(analysis["summary"]["rally_burst_count"], 1)
+        self.assertGreaterEqual(analysis["summary"]["cheer_count"], 1)
+
+        feats = audio_features_for_interval(analysis, 1.5, 5.5)
+        self.assertGreaterEqual(feats["audio_hit_count"], 4)
+        self.assertGreater(feats["audio_post_cheer_z"], 2.5)
+        self.assertGreater(feats["audio_score"], 0.4)
+
+        quiet_feats = audio_features_for_interval(analysis, 9.0, 11.5)
+        self.assertLess(quiet_feats["audio_score"], feats["audio_score"])
+
+    def test_handles_empty_and_silent_audio_gracefully(self):
+        empty = analyze_audio_waveform(np.empty(0, dtype=np.float32))
+        self.assertFalse(empty["has_audio"])
+        self.assertEqual(audio_features_for_interval(empty, 0.0, 5.0)["audio_score"], 0.0)
+
+        silent = analyze_audio_waveform(np.zeros(16000 * 3, dtype=np.float32))
+        self.assertTrue(silent["has_audio"])
+        self.assertEqual(silent["summary"]["hit_count"], 0)
+        self.assertEqual(silent["summary"]["cheer_count"], 0)
+
+
+class YoloEAndBatchedPoseTests(unittest.TestCase):
+    def test_yoloe_caches_prompt_embeddings_and_returns_detections(self):
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "yoloe-11s-seg.pt"
+            ckpt.write_bytes(b"fake-yoloe")
+            fake_box_cls = MagicMock()
+            fake_box_cls.xyxy.float.return_value.cpu.return_value.numpy.return_value = np.array([[10.0, 20.0, 40.0, 50.0]])
+            fake_box_cls.conf.float.return_value.cpu.return_value.numpy.return_value = np.array([0.88])
+            fake_box_cls.cls.int.return_value.cpu.return_value.numpy.return_value = np.array([1])
+            fake_box_cls.__len__.return_value = 1
+            fake_result = MagicMock(boxes=fake_box_cls, names={0: "badminton racket", 1: "shuttlecock"})
+            fake_model = MagicMock()
+            fake_model.get_text_pe.return_value = "pe-tensor"
+            fake_model.predict.return_value = [fake_result]
+
+            with patch("worker.highlight.objects.resolve_device", return_value="mps"), patch(
+                "worker.highlight.objects.YOLOE", return_value=fake_model
+            ):
+                det = YoloEObjects(ckpt, device="mps")
+                img = np.zeros((100, 100, 3), dtype=np.uint8)
+                out1 = det.detect(img, ["badminton racket", "shuttlecock"])
+                out2 = det.detect(img, ["badminton racket", "shuttlecock"])
+                out3 = det.detect(img, ["shuttlecock"])
+
+            self.assertEqual(det.calls, 3)
+            self.assertEqual(out1[0].label, "shuttlecock")
+            self.assertAlmostEqual(out1[0].conf, 0.88, places=2)
+            # Prompt embeddings cached across out1 and out2, recomputed only for out3.
+            self.assertEqual(fake_model.get_text_pe.call_count, 2)
+            self.assertEqual(fake_model.set_classes.call_count, 2)
+            self.assertEqual(out2[0].label, "shuttlecock")
+            self.assertEqual(len(out3), 1)
+
+        with self.assertRaises(FileNotFoundError):
+            require_yoloe_weights(Path("/nonexistent/yoloe-11s-seg.pt"))
+
+    def test_pose_detector_batches_inference_and_tracks_chronologically(self):
+        def make_fake_result(x_offset: float):
+            boxes_np = MagicMock()
+            boxes_np.conf = np.array([0.9], dtype=np.float32)
+            boxes_np.xyxy = np.array([[10.0 + x_offset, 20.0, 50.0 + x_offset, 120.0]], dtype=np.float32)
+            boxes_np.__len__.return_value = 1
+            res = MagicMock()
+            res.boxes.cpu.return_value.numpy.return_value = boxes_np
+            res.keypoints.data.cpu.return_value.numpy.return_value = np.zeros((1, 17, 3), dtype=np.float32)
+            return res
+
+        fake_yolo = MagicMock()
+        fake_yolo.predict.return_value = [make_fake_result(0), make_fake_result(10), make_fake_result(20)]
+        seen_boxes = []
+
+        class FakeTracker:
+            def update(self, boxes):
+                seen_boxes.append(float(boxes.xyxy[0, 0]))
+                return np.array([[0, 0, 0, 0, 7, 0.9, 0, 0]], dtype=np.float32)
+
+        with patch("worker.highlight.pose.resolve_device", return_value="mps"), patch(
+            "worker.highlight.pose.YOLO", return_value=fake_yolo
+        ), patch("worker.highlight.pose.TRACKER_MAP", {"bytetrack": lambda args: FakeTracker()}):
+            detector = PoseDetector("yolo11s-pose.pt", input_width=640, device="mps")
+            frames = [torch.zeros((360, 640, 3), dtype=torch.uint8) for _ in range(3)]
+            outputs = detector.detect_batch(frames)
+
+        self.assertEqual(fake_yolo.predict.call_count, 1)
+        batch_tensor = fake_yolo.predict.call_args.args[0]
+        self.assertEqual(tuple(batch_tensor.shape[:2]), (3, 3))
+        self.assertEqual(seen_boxes, [10.0, 20.0, 30.0])
+        self.assertEqual(len(outputs), 3)
+        self.assertEqual(int(outputs[0].track_ids[0]), 7)
+
+    def test_prefetch_batch_iterator_and_tensorrt_cuda_guard(self):
+        frames = [Frame(i, i * 0.1, torch.zeros((4, 4, 3), dtype=torch.uint8)) for i in range(7)]
+        sync_batches = [[f.index for f in b] for b in _iter_batches(iter(frames), batch_size=3, prefetch_batches=0)]
+        async_batches = [[f.index for f in b] for b in _iter_batches(iter(frames), batch_size=3, prefetch_batches=2)]
+        self.assertEqual(sync_batches, [[0, 1, 2], [3, 4, 5], [6]])
+        self.assertEqual(async_batches, sync_batches)
+        self.assertEqual(default_pose_batch_size("cuda:0"), 16)
+        self.assertEqual(default_pose_batch_size("mps"), 1)
+        with patch("worker.highlight.pose.resolve_device", return_value="mps"):
+            with self.assertRaises(RuntimeError):
+                export_pose_tensorrt(Path("yolo11s-pose.pt"), input_width=1280, device="mps")
+
+
+class VlmRerankTests(unittest.TestCase):
+    def test_url_and_decision_validation_enforces_safety_and_boundary_invariant(self):
+        self.assertTrue(validate_vlm_api_url("https://api.openai.com/v1/chat/completions").startswith("https://"))
+        self.assertTrue(validate_vlm_api_url("http://127.0.0.1:11434/v1/chat/completions").startswith("http://"))
+        with self.assertRaises(ValueError):
+            validate_vlm_api_url("http://remote-vlm.example.com/v1/chat/completions")
+
+        review = validate_vlm_decision(
+            {
+                "decision": "highlight_candidate",
+                "interest_score": 8.7,
+                "reason": "Fast jump smash followed by diving return.",
+                "tags": ["smash", "defense"],
+                "evidence_refs": ["kf:0", "kf:2"],
+                "boundary_verified": True,  # VLM attempt to claim boundary verification must be neutralized!
+            },
+            candidate_id="C01",
+            known_refs={"kf:0", "kf:1", "kf:2"},
+            keyframe_times_s=[1.0, 2.0, 3.0],
+        )
+        self.assertFalse(review.boundary_verified)
+        self.assertEqual(review.decision, "highlight_candidate")
+
+        with self.assertRaises(ValueError):
+            validate_vlm_decision(
+                {
+                    "decision": "highlight_candidate",
+                    "interest_score": 7.0,
+                    "reason": "ok",
+                    "evidence_refs": ["kf:999"],
+                },
+                candidate_id="C01",
+                known_refs={"kf:0"},
+                keyframe_times_s=[1.0],
+            )
+
+    def test_reranker_filters_rejects_reorders_and_hides_api_key(self):
+        u1 = GameUnit(
+            "badminton", "motion_candidate", 10.0, 18.0, 10.0, 18.0,
+            "motion_lull", "motion_lull", False, False, "main", [], ranking_score=0.90, features={},
+        )
+        u2 = GameUnit(
+            "badminton", "motion_candidate", 30.0, 42.0, 30.0, 42.0,
+            "motion_lull", "motion_lull", False, False, "main", [], ranking_score=0.70, features={},
+        )
+        u3 = GameUnit(
+            "badminton", "motion_candidate", 60.0, 70.0, 60.0, 70.0,
+            "motion_lull", "motion_lull", False, False, "main", [], ranking_score=0.60, features={},
+        )
+
+        responses = [
+            # C01 (u1): shuttle pickup -> rejected!
+            {"decision": "reject", "interest_score": 1.0, "reason": "Players walking to pick up shuttle.", "tags": ["shuttle_pickup"], "evidence_refs": ["kf:0"], "boundary_verified": False},
+            # C02 (u2): decent rally
+            {"decision": "highlight_candidate", "interest_score": 6.0, "reason": "Steady mid-court exchange.", "tags": ["rally"], "evidence_refs": ["kf:0"], "boundary_verified": False},
+            # C03 (u3): spectacular smash -> jumps ahead of u2!
+            {"decision": "highlight_candidate", "interest_score": 9.6, "reason": "Explosive jump smash and dive save.", "tags": ["smash"], "evidence_refs": ["kf:1"], "boundary_verified": True},
+        ]
+        seen_headers = []
+
+        def fake_post(url, payload, headers, timeout):
+            seen_headers.append(dict(headers))
+            idx = len(seen_headers) - 1
+            return {"choices": [{"message": {"content": "```json\n" + json.dumps(responses[idx]) + "\n```"}}]}
+
+        def fake_extract(video_path, times_s, **kwargs):
+            return [(f"kf:{i}", t, "data:image/jpeg;base64,AAAA") for i, t in enumerate(times_s)]
+
+        cfg = VlmConfig(
+            api_url="http://127.0.0.1:11434/v1/chat/completions",
+            model="qwen3-vl:8b",
+            api_key="SUPER_SECRET_VLM_KEY",
+            top_k=3,
+            keyframes_per_candidate=3,
+            vlm_weight=0.5,
+        )
+        reranked, report = rerank_candidates_with_vlm(
+            Path("dummy.mp4"),
+            [u1, u2, u3],
+            cfg,
+            http_post_json=fake_post,
+            keyframe_extractor=fake_extract,
+        )
+        self.assertEqual(len(reranked), 2)
+        self.assertEqual(reranked[0].play_start_s, 60.0)  # u3 promoted above u2!
+        self.assertEqual(reranked[1].play_start_s, 30.0)
+        self.assertEqual(report["rejected_count"], 1)
+        self.assertFalse(reranked[0].features["vlm_review"]["boundary_verified"])
+        self.assertEqual(seen_headers[0]["Authorization"], "Bearer SUPER_SECRET_VLM_KEY")
+        self.assertNotIn("SUPER_SECRET_VLM_KEY", json.dumps(report))
+        self.assertEqual(len(sample_candidate_times(10.0, 20.0, count=4, peak_s=15.0)), 4)
+
+
+class WorkerUpgradeWiringTests(unittest.TestCase):
+    def test_worker_job_spec_and_commands_wire_yoloe_shuttle_audio_batch_and_vlm(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "match.mp4"
+            court = root / "court.json"
+            detect_dir = root / "detect"
+            plays_dir = root / "plays"
+            models_dir = root / "models"
+            for d in (detect_dir, plays_dir, models_dir):
+                d.mkdir()
+            video.write_bytes(b"video")
+            court.write_text(json.dumps(VALID_COURT))
+            pose_pt = models_dir / "yolo11s-pose.pt"
+            yoloe_pt = models_dir / "yoloe-11s-seg.pt"
+            shuttle_pt = models_dir / "tracknetv3.pt"
+            for p in (pose_pt, yoloe_pt, shuttle_pt):
+                p.write_bytes(b"weights")
+
+            spec = WorkerJobSpec(
+                job_id="job-upg-1",
+                court_config=VALID_COURT,
+                input_file=video,
+                output_tar=root / "result.tar",
+                shuttle_model=str(shuttle_pt),
+                enable_audio=True,
+                pose_batch_size=16,
+                pose_tensorrt=True,
+                video_encoder="h264_nvenc",
+                vlm_api_url="http://127.0.0.1:11434/v1/chat/completions",
+                vlm_model="qwen3-vl:8b",
+                vlm_api_key="SECRET_TOKEN_XYZ",
+                vlm_top_k=10,
+            )
+            self.assertEqual(spec.detail_backend, "yoloe")
+            env = spec.to_worker_env(target="windows", device="cuda:0")
+            env["HIGHLIGHT_MODELS_DIR"] = str(models_dir)
+            cfg = parse_config([], env=env)
+            require_local_checkpoints(cfg)
+
+            detect_cmd = build_detect_command(cfg, video_path=video, court_path=court, detect_dir=detect_dir)
+            self.assertIn("yoloe", detect_cmd)
+            self.assertIn("--yoloe-model", detect_cmd)
+            self.assertIn("--shuttle-model", detect_cmd)
+            self.assertIn("--batch-size", detect_cmd)
+            self.assertIn("--tensorrt", detect_cmd)
+
+            (detect_dir / "match_poses.npz").write_bytes(b"npz")
+            (detect_dir / "match_highlights.json").write_text("{}")
+            (detect_dir / "match_shuttle.json").write_text("{}")
+            plays_cmd = build_plays_command(cfg, video_path=video, court_path=court, detect_dir=detect_dir, plays_dir=plays_dir)
+            self.assertIn("--sam-evidence", plays_cmd)
+            self.assertIn("--shuttle-evidence", plays_cmd)
+            self.assertIn("--video-encoder", plays_cmd)
+            self.assertIn("h264_nvenc", plays_cmd)
+            self.assertIn("--vlm-api-url", plays_cmd)
+            self.assertIn("--vlm-model", plays_cmd)
+            self.assertNotIn("SECRET_TOKEN_XYZ", " ".join(plays_cmd))
+
+            # Verify collect_output_files bundles shuttle, audio, and vlm review artifacts.
+            (plays_dir / "match_plays.json").write_text(json.dumps({"selected_units": [], "reel": None}))
+            (plays_dir / "review.html").write_text("<html></html>")
+            (plays_dir / "match_audio.json").write_text("{}")
+            (plays_dir / "vlm_review.json").write_text("{}")
+            members, summary = collect_output_files(
+                video_stem="match", court_path=court, detect_dir=detect_dir, plays_dir=plays_dir
+            )
+            arcs = {arc for arc, _ in members}
+            self.assertIn("detect/match_shuttle.json", arcs)
+            self.assertIn("plays/match_audio.json", arcs)
+            self.assertIn("plays/vlm_review.json", arcs)
+            self.assertEqual(summary["shuttle_json"], "detect/match_shuttle.json")
+            self.assertEqual(summary["audio_json"], "plays/match_audio.json")
+            self.assertEqual(summary["vlm_review_json"], "plays/vlm_review.json")
+
+    def test_score_units_combines_pose_shuttle_and_audio_without_mutating_verification(self):
+        u_quiet = GameUnit(
+            "badminton", "motion_candidate", 0.0, 5.0, 0.0, 5.0,
+            "motion_lull", "motion_lull", False, False, "main", [],
+            features={"motion_seed_score": 0.65},
+        )
+        u_rich = GameUnit(
+            "badminton", "motion_candidate", 10.0, 15.0, 10.0, 15.0,
+            "motion_lull", "motion_lull", False, False, "main", [],
+            features={"motion_seed_score": 0.65},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [
+                {"frame_index": 300, "time_s": 10.5, "x": 900, "y": 300, "visibility": 1, "confidence": 0.9, "observation_kind": "observed"},
+                {"frame_index": 310, "time_s": 10.8, "x": 900, "y": 800, "visibility": 1, "confidence": 0.9, "observation_kind": "observed"},
+                {"frame_index": 320, "time_s": 11.1, "x": 900, "y": 280, "visibility": 1, "confidence": 0.9, "observation_kind": "observed"},
+            ],
+            "hits": [{"frame_index": 310, "time_s": 10.8, "x": 900, "y": 800, "angle_change_deg": 170.0, "speed_before_px_s": 1000.0, "speed_after_px_s": 1600.0, "speed_ratio": 1.6, "is_smash_candidate": True, "confidence": 0.9}],
+            "rallies": [],
+        }
+        audio = {
+            "has_audio": True,
+            "hits": [{"time_s": 10.8, "strength_z": 9.0, "high_band_energy": 0.5, "is_smash_audio": True}],
+            "rally_bursts": [{"start_s": 10.5, "end_s": 13.0, "hit_count": 5, "hits_per_s": 2.0, "peak_strength_z": 9.0, "smash_hit_count": 1}],
+            "cheers": [{"start_s": 15.2, "end_s": 16.8, "peak_s": 15.8, "peak_z": 5.2, "mean_z": 4.0}],
+        }
+        score_units([u_quiet, u_rich], [], shuttle_analysis=shuttle, audio_analysis=audio)
+        selected = select_units([u_quiet, u_rich], max_highlights=1, budget_s=20.0)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].play_start_s, 10.0)
+        self.assertEqual(selected[0].boundary_status, "estimated")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,8 +66,8 @@ COPY --from=builder /opt/uv-tools /opt/uv-tools
 COPY --from=builder /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --from=builder /app/.venv /app/.venv
 COPY worker ./worker
-COPY models/yolo11s-pose.pt /app/models/yolo11s-pose.pt
-COPY models/sam3.pt /app/models/sam3.pt
+# Pre-bake required default weights (YOLO11-pose + YOLOE) and optional TrackNetV3 / SAM 3 weights if present.
+COPY models/yolo11s-pose.pt models/yoloe-11s-seg.pt models/tracknetv3.p[t] models/sam3.p[t] /app/models/
 
 USER worker
 

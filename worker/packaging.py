@@ -157,11 +157,28 @@ def collect_output_files(
             members.append((clip_arc, clip_path))
             seen_arcnames.add(clip_arc)
 
-    # Optional court diagnostic JSON/preview saved by highlight-detect
-    for extra_name in (f"{video_stem}_court.json", f"{video_stem}_court.jpg"):
+    # Optional court diagnostic, TrackNetV3 shuttle, audio DSP, and VLM review artifacts
+    shuttle_arc: str | None = None
+    for extra_name in (f"{video_stem}_court.json", f"{video_stem}_court.jpg", f"{video_stem}_shuttle.json"):
         extra_path = detect_dir / extra_name
         if extra_path.is_file():
             arc = f"detect/{extra_name}"
+            if extra_name.endswith("_shuttle.json"):
+                shuttle_arc = arc
+            if arc not in seen_arcnames:
+                members.append((arc, extra_path))
+                seen_arcnames.add(arc)
+
+    audio_arc: str | None = None
+    vlm_arc: str | None = None
+    for extra_name in (f"{video_stem}_audio.json", "vlm_review.json"):
+        extra_path = plays_dir / extra_name
+        if extra_path.is_file():
+            arc = f"plays/{extra_name}"
+            if extra_name.endswith("_audio.json"):
+                audio_arc = arc
+            elif extra_name == "vlm_review.json":
+                vlm_arc = arc
             if arc not in seen_arcnames:
                 members.append((arc, extra_path))
                 seen_arcnames.add(arc)
@@ -175,6 +192,9 @@ def collect_output_files(
         "poses_npz": f"detect/{poses_path.name}",
         "highlights_json": f"detect/{highlights_path.name}",
         "court_json": "court.json",
+        "shuttle_json": shuttle_arc,
+        "audio_json": audio_arc,
+        "vlm_review_json": vlm_arc,
     }
     return members, summary
 

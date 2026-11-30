@@ -33,6 +33,46 @@ SKELETON = (
 STRIDE = 32  # YOLO input height and width must be multiples of this
 
 
+def default_pose_batch_size(device: str) -> int:
+    """Use batched inference on NVIDIA CUDA and single-frame by default on Apple MPS."""
+    return 16 if device.startswith("cuda") else 1
+
+
+def export_pose_tensorrt(
+    model_path: Path,
+    *,
+    input_width: int,
+    batch_size: int = 16,
+    device: str = "cuda:0",
+) -> Path:
+    """Export (or reuse) a dynamic-batch FP16 TensorRT engine for a YOLO pose checkpoint."""
+    resolved = resolve_device(device)
+    if not resolved.startswith("cuda"):
+        raise RuntimeError(f"TensorRT FP16 export requires a CUDA device, got {resolved!r}")
+    if model_path.suffix.lower() == ".engine":
+        if not model_path.is_file():
+            raise FileNotFoundError(f"TensorRT pose engine not found: {model_path}")
+        return model_path
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Pose checkpoint not found for TensorRT export: {model_path}")
+    target = model_path.with_name(f"{model_path.stem}_w{input_width}_b{batch_size}_fp16.engine")
+    if target.is_file():
+        return target
+    exported = Path(
+        YOLO(str(model_path)).export(
+            format="engine",
+            half=True,
+            imgsz=input_width,
+            batch=batch_size,
+            dynamic=True,
+            device=resolved,
+        )
+    )
+    if exported != target:
+        exported.replace(target)
+    return target
+
+
 @dataclass
 class FramePoses:
     """Everyone detected in one frame. Coordinates are in source-video pixels."""
@@ -66,6 +106,8 @@ class PoseDetector:
         device = resolve_device(device)
         if input_width < STRIDE or input_width % STRIDE:
             raise ValueError(f"input_width must be a positive multiple of {STRIDE}, got {input_width}")
+        self.model_path = Path(model)
+        self.is_engine = self.model_path.suffix.lower() == ".engine"
         self.model = YOLO(str(model))
         self.input_width = input_width
         self.device = device
@@ -76,26 +118,45 @@ class PoseDetector:
         self.detect_conf = min(conf, tracker_cfg.track_low_thresh)
 
     def __call__(self, rgb: torch.Tensor) -> FramePoses:
-        x, scale = self._preprocess(rgb)
-        result = self.model.predict(x, conf=self.detect_conf, device=self.device, quantize=16, verbose=False)[0]
-        boxes = result.boxes.cpu().numpy()
-        track_ids = np.full(len(boxes), -1, dtype=np.int32)
-        tracks = self.tracker.update(boxes)  # rows: x1, y1, x2, y2, track_id, score, cls, detection index
-        if len(tracks):
-            track_ids[tracks[:, 7].astype(int)] = tracks[:, 4].astype(int)
-        # Weak detections are only kept when they continue a track.
-        keep = (boxes.conf >= self.conf) | (track_ids >= 0)
-        return FramePoses(
-            track_ids=track_ids[keep],
-            boxes=boxes.xyxy[keep] / scale,
-            scores=boxes.conf[keep],
-            keypoints=_rescale_keypoints(result.keypoints.data.cpu().numpy()[keep], scale),
-        )
+        return self.detect_batch([rgb])[0]
+
+    def detect_batch(self, frames: list[torch.Tensor]) -> list[FramePoses]:
+        """Run batched YOLO pose inference on GPU tensors and update ByteTrack in frame order."""
+        if not frames:
+            return []
+        x, scale = self._preprocess_batch(frames)
+        predict_kwargs = {"conf": self.detect_conf, "device": self.device, "verbose": False}
+        if not self.is_engine:
+            predict_kwargs["quantize"] = 16
+        results = self.model.predict(x, **predict_kwargs)
+        outputs: list[FramePoses] = []
+        for result in results:
+            boxes = result.boxes.cpu().numpy()
+            track_ids = np.full(len(boxes), -1, dtype=np.int32)
+            tracks = self.tracker.update(boxes)  # rows: x1, y1, x2, y2, track_id, score, cls, detection index
+            if len(tracks):
+                track_ids[tracks[:, 7].astype(int)] = tracks[:, 4].astype(int)
+            # Weak detections are only kept when they continue a track.
+            keep = (boxes.conf >= self.conf) | (track_ids >= 0)
+            outputs.append(
+                FramePoses(
+                    track_ids=track_ids[keep],
+                    boxes=boxes.xyxy[keep] / scale,
+                    scores=boxes.conf[keep],
+                    keypoints=_rescale_keypoints(result.keypoints.data.cpu().numpy()[keep], scale),
+                )
+            )
+        return outputs
 
     def _preprocess(self, rgb: torch.Tensor) -> tuple[torch.Tensor, float]:
         """(H, W, 3) uint8 -> (1, 3, h, w) float in [0, 1], width = input_width, height padded to STRIDE."""
-        height, width = rgb.shape[:2]
-        x = rgb.permute(2, 0, 1).unsqueeze(0).float().div_(255)
+        return self._preprocess_batch([rgb])
+
+    def _preprocess_batch(self, frames: list[torch.Tensor]) -> tuple[torch.Tensor, float]:
+        """List of (H, W, 3) uint8 -> (B, 3, h, w) float in [0, 1], resized/padded in one GPU op."""
+        height, width = frames[0].shape[:2]
+        stacked = torch.stack(frames, dim=0) if len(frames) > 1 else frames[0].unsqueeze(0)
+        x = stacked.permute(0, 3, 1, 2).float().div_(255)
         scale = self.input_width / width
         new_height = round(height * scale)
         if scale != 1:

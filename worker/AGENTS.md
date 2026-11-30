@@ -20,14 +20,17 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 
 | Files under `worker/highlight/` | Responsibility |
 | --- | --- |
-| `video.py`, `pose.py`, `extract_pose.py` | CUDA/NVDEC & MPS/OpenCV decoding, YOLO poses, CPU ByteTrack, caches |
+| `video.py`, `pose.py`, `extract_pose.py` | CUDA/NVDEC & MPS/OpenCV decoding, batched YOLO poses (+ optional CUDA TensorRT FP16), decode prefetch, CPU ByteTrack, caches |
 | `court.py`, `court_geometry.py` | Player ROI, opt-in line diagnostics, explicit floor landmark calibration |
 | `motion.py` | Strong motion seeds and bounded context expansion |
-| `game_units.py`, `plays.py` | Event-defined plays, motion mode, ranking, exports |
-| `pattern_signals.py`, `patterns.py` | Temporal action rules, cached SAM support, optional refinement |
-| `badminton.py`, `badminton_events.py` | Sparse pose candidates and budgeted detail keyframes |
+| `game_units.py`, `plays.py` | Event-defined plays, motion + TrackNetV3 shuttle refinement, multi-signal scoring (pose + shuttle + audio + VLM), exports |
+| `shuttle.py` | Official TrackNetV3 UNet GPU tracking, direct vs interpolated separation, hit/net-crossing/rally analysis (`highlight-shuttle`) |
+| `audio.py` | FFmpeg PCM + NumPy STFT DSP hit transients, rally tempo bursts, post-rally cheer/applause scoring (`highlight-audio`) |
+| `vlm_rerank.py` | Stdlib OpenAI-compatible Vision API reranker (Gemini/OpenAI/local Qwen3-VL) for top-K candidates without boundary verification |
+| `pattern_signals.py`, `patterns.py` | Temporal action rules, cached detail support, optional refinement, H.264/NVENC/VideoToolbox clip export |
+| `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted YOLOE (default) / SAM 3 / YOLO keyframes, optional TrackNetV3 stage |
 | `detect.py`, `signals.py`, `candidates.py`, `shots.py` | Sport dispatch, original cues, inferred basket outcomes |
-| `sam.py`, `objects.py`, `viz.py` | Detail inference and visualization |
+| `sam.py`, `objects.py`, `viz.py` | Open-vocab YOLOE (`YoloEObjects`), opt-in SAM 3 (`Sam3`), closed-set YOLO (`YoloObjects`), visualization |
 | `fusion.py`, `fusion_signals.py`, `fusion_review.py` | Multi-rate overlays, evidence packets, validated agent reviews |
 | `discovery_signals.py`, `discovery_plan.py` | Dense CV/optional pose seeds and independent SAM request scheduling |
 | `discovery_sam.py`, `discovery_candidates.py`, `discovery.py` | Exact-input cache, bounded candidate union, discovery CLI (`../SPEC.md`) |
@@ -67,7 +70,14 @@ and Mac resources. Behavior tests live in `../tests/`.
   Keep unassociated evidence reviewable without claiming airborne court identity.
 - Pose cache keys include source/checkpoint identity, stride, width, confidence.
   Associate saved SAM by source frame/geometry/crop, not cross-cache IDs.
-- Preserve CUDA/NVDEC and MPS/OpenCV paths; never silently use CPU inference.
+- Preserve CUDA/NVDEC and MPS/OpenCV paths; never silently use CPU inference
+  (including TrackNetV3, YOLOE, SAM 3, and CUDA-only TensorRT FP16 export).
+- Separate TrackNetV3 direct heatmap detections (`observed`) from short-gap
+  fills (`interpolated`); never let interpolated points or tracking losses
+  verify hits, landings, or rally boundaries.
+- Audio DSP peaks/cheers and OpenAI-compatible VLM reviews are auxiliary
+  interest signals only; VLM responses never set `boundary_verified=True` and
+  `VLM_API_KEY` must never be passed on CLI argv or written to manifests/logs.
 - Fusion keeps native object labels, source frame/time, sampling gaps, and bounded
   display ages. Flying objects need more than ground-ROI membership. LLM reviews
   cite existing evidence IDs; interest judgments never add boundary verification.

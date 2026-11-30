@@ -70,8 +70,12 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
                     <h3>{job.title}</h3>
                     <span className={`pill pill-${meta.tone}`}>{meta.label}</span>
                     <span className="pill pill-outline">{targetLabel}</span>
-                    {job.detail_backend === "none" && (
+                    {job.detail_backend === "none" ? (
                       <span className="pill pill-outline">포즈 전용</span>
+                    ) : job.detail_backend === "sam3" ? (
+                      <span className="pill pill-outline">SAM 3</span>
+                    ) : (
+                      <span className="pill pill-outline">YOLOE</span>
                     )}
                   </div>
                   <span className="job-time">{formatDateTime(job.created_at)}</span>

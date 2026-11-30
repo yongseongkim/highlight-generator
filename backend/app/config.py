@@ -48,6 +48,17 @@ class Settings:
     worker_token: str = ""
     windows_heartbeat_ttl_s: float = 90.0
 
+    # Optional worker pipeline acceleration & quality features
+    worker_shuttle_model: str = ""
+    worker_enable_audio: bool = True
+    worker_pose_batch_size: int = 0
+    worker_pose_tensorrt: bool = False
+    worker_video_encoder: str = "libx264"
+    vlm_api_url: str = ""
+    vlm_model: str = ""
+    vlm_api_key: str = ""
+    vlm_top_k: int = 12
+
     # Google Login OAuth (openid email profile)
     google_oauth_client_id: str = ""
     google_oauth_client_secret: str = ""
@@ -128,6 +139,15 @@ class Settings:
             max_upload_bytes=int(e.get("MAX_UPLOAD_BYTES", str(4 * 1024 * 1024 * 1024))),
             worker_token=e.get("WORKER_TOKEN", "").strip(),
             windows_heartbeat_ttl_s=float(e.get("WINDOWS_HEARTBEAT_TTL_S", "90")),
+            worker_shuttle_model=e.get("SHUTTLE_MODEL", "").strip(),
+            worker_enable_audio=e.get("ENABLE_AUDIO", "true").strip().lower() not in {"0", "false", "no"},
+            worker_pose_batch_size=int(e.get("POSE_BATCH_SIZE", "0")),
+            worker_pose_tensorrt=e.get("POSE_TENSORRT", "").strip().lower() in {"1", "true", "yes"},
+            worker_video_encoder=e.get("VIDEO_ENCODER", "libx264").strip(),
+            vlm_api_url=e.get("VLM_API_URL", "").strip(),
+            vlm_model=e.get("VLM_MODEL", "").strip(),
+            vlm_api_key=e.get("VLM_API_KEY", "").strip(),
+            vlm_top_k=int(e.get("VLM_TOP_K", "12")),
             google_oauth_client_id=e.get("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
             google_oauth_client_secret=e.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip(),
             gdrive_client_id=e.get("GDRIVE_CLIENT_ID", "").strip(),
