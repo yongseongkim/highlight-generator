@@ -28,9 +28,9 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `audio.py` | FFmpeg PCM + NumPy STFT DSP hit transients, rally tempo bursts, post-rally cheer/applause scoring (`highlight-audio`) |
 | `vlm_rerank.py` | Stdlib OpenAI-compatible Vision API reranker (Gemini/OpenAI/local Qwen3-VL) for top-K candidates without boundary verification |
 | `pattern_signals.py`, `patterns.py` | Temporal action rules, cached detail support, optional refinement, H.264/NVENC/VideoToolbox clip export |
-| `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted YOLOE (default) / SAM 3 / YOLO keyframes, optional TrackNetV3 stage |
+| `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted SAM 3 (default) / YOLOE / YOLO keyframes, optional TrackNetV3 stage |
 | `detect.py`, `signals.py`, `candidates.py`, `shots.py` | Sport dispatch, original cues, inferred basket outcomes |
-| `sam.py`, `objects.py`, `viz.py` | Open-vocab YOLOE (`YoloEObjects`), opt-in SAM 3 (`Sam3`), closed-set YOLO (`YoloObjects`), visualization |
+| `sam.py`, `objects.py`, `viz.py` | SAM 3 (`Sam3`, default), opt-in YOLOE (`YoloEObjects`), closed-set YOLO (`YoloObjects`), visualization |
 | `fusion.py`, `fusion_signals.py`, `fusion_review.py` | Multi-rate overlays, evidence packets, validated agent reviews |
 | `discovery_signals.py`, `discovery_plan.py` | Dense CV/optional pose seeds and independent SAM request scheduling |
 | `discovery_sam.py`, `discovery_candidates.py`, `discovery.py` | Exact-input cache, bounded candidate union, discovery CLI (`../SPEC.md`) |

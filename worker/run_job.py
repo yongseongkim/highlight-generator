@@ -162,7 +162,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser.add_argument("--sport", default=environ.get("SPORT", "badminton"), choices=["badminton"])
     parser.add_argument("--device", default=environ.get("DEVICE", "cuda:0"))
     parser.add_argument("--video-name", default=environ.get("VIDEO_NAME", "input.mp4"))
-    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", "yoloe"), choices=["yoloe", "sam3", "none"])
+    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", "sam3"), choices=["sam3", "yoloe", "none"])
     parser.add_argument("--pose-model", type=Path, default=Path(environ.get("POSE_MODEL", str(models_dir / "yolo11s-pose.pt"))))
     parser.add_argument("--yoloe-model", type=Path, default=Path(environ.get("YOLOE_MODEL", str(models_dir / "yoloe-11s-seg.pt"))))
     parser.add_argument("--sam-model", type=Path, default=Path(environ.get("SAM_MODEL", str(models_dir / "sam3.pt"))))

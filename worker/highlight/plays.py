@@ -32,7 +32,7 @@ from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
 from worker.highlight.patterns import _cut_review_clip, _reel, load_evidence
 from worker.highlight.pose import file_identity, load_poses
-from worker.highlight.shuttle import load_shuttle_evidence
+from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
 
 
@@ -201,6 +201,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.shuttle_evidence is not None:
         try:
             shuttle_analysis = load_shuttle_evidence(args.shuttle_evidence, args.video)
+            if court is not None:
+                shuttle_analysis = reanalyze_shuttle_analysis(
+                    shuttle_analysis,
+                    court_polygon=court.polygon,
+                    net_segment=court.net,
+                )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             parser.error(str(exc))
 
@@ -225,7 +231,13 @@ def main(argv: list[str] | None = None) -> None:
         units = expand_seeds(samples, events, duration, args.sport, args.court_id,
                              before_s=args.motion_before, after_s=args.motion_after)
         if shuttle_analysis is not None and args.sport == "badminton":
-            units = refine_motion_units_with_shuttle(units, shuttle_analysis, duration, court_id=args.court_id)
+            units = refine_motion_units_with_shuttle(
+                units,
+                shuttle_analysis,
+                duration,
+                court_id=args.court_id,
+                activity_samples=samples,
+            )
             diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", []))
         diagnostics.update(seed_threshold=threshold, seed_count=len(events), context_candidates=len(units))
         mode = "motion_seed_expansion"
@@ -264,7 +276,13 @@ def main(argv: list[str] | None = None) -> None:
         for action in actions:
             action.sam = sam_support(action, poses, details, court)
 
-    score_units(units, actions, shuttle_analysis=shuttle_analysis, audio_analysis=audio_analysis)
+    score_units(
+        units,
+        actions,
+        shuttle_analysis=shuttle_analysis,
+        audio_analysis=audio_analysis,
+        activity_samples=samples if args.motion_seeds else None,
+    )
 
     vlm_report = None
     candidates_for_selection = units

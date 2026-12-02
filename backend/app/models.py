@@ -38,7 +38,7 @@ class JobRecord:
     source_type: str  # upload | youtube
     video_name: str
     sport: str = "badminton"
-    detail_backend: str = "yoloe"
+    detail_backend: str = "sam3"
     requested_target: str = "auto"
     assigned_target: str | None = None
     assigned_worker_id: str | None = None

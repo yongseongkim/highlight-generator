@@ -9,11 +9,14 @@ import argparse
 from collections import Counter
 import csv
 from dataclasses import asdict
+from functools import lru_cache
 import html
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import time
 
 import cv2
@@ -99,6 +102,55 @@ def _preview(video: Path, action: Action, poses: dict, destination: Path) -> np.
     return image
 
 
+@lru_cache(maxsize=8)
+def _ffmpeg_supports_encoder(ffmpeg_bin: str, encoder: str) -> bool:
+    """Probe whether the given ffmpeg binary has `encoder` compiled in."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    return any(encoder in line.split() for line in proc.stdout.splitlines())
+
+
+def _resolve_ffmpeg_encoder(video_encoder: str) -> tuple[str, list[str], str]:
+    """Select an FFmpeg binary supporting `video_encoder`, falling back safely to libx264."""
+    encoder_flags = {
+        "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"],
+        "h264_videotoolbox": ["-c:v", "h264_videotoolbox", "-q:v", "65"],
+        "libx264": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
+    }
+    if video_encoder not in encoder_flags:
+        raise ValueError(f"Unsupported video_encoder: {video_encoder!r}")
+    bundled = imageio_ffmpeg.get_ffmpeg_exe()
+    if video_encoder == "libx264":
+        return bundled, encoder_flags["libx264"], "libx264"
+    # System ffmpeg (Windows/Linux/macOS) typically ships with NVENC/VideoToolbox whereas
+    # imageio_ffmpeg's bundled Linux binary omits h264_nvenc.
+    candidates: list[str] = []
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        candidates.append(sys_ffmpeg)
+    if bundled not in candidates:
+        candidates.append(bundled)
+    for binary in candidates:
+        if _ffmpeg_supports_encoder(binary, video_encoder):
+            return binary, encoder_flags[video_encoder], video_encoder
+    print(
+        f"[export] WARNING: {video_encoder} is unavailable in system/bundled ffmpeg; falling back to libx264",
+        file=sys.stderr,
+        flush=True,
+    )
+    return bundled, encoder_flags["libx264"], "libx264"
+
+
 def _cut_review_clip(
     video: Path,
     start_s: float,
@@ -108,18 +160,30 @@ def _cut_review_clip(
     video_encoder: str = "libx264",
 ) -> None:
     """Transcoding discards pre-seek keyframe context; make review clips 720p30."""
-    if video_encoder == "h264_nvenc":
-        enc_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]
-    elif video_encoder == "h264_videotoolbox":
-        enc_args = ["-c:v", "h264_videotoolbox", "-q:v", "65"]
-    elif video_encoder == "libx264":
-        enc_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"]
-    else:
-        raise ValueError(f"Unsupported video_encoder: {video_encoder!r}")
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-ss", f"{start_s:.6f}",
-                    "-i", str(video), "-t", f"{end_s - start_s:.6f}", "-map", "0:v:0", "-map", "0:a?",
-                    "-vf", "scale=1280:-2,fps=30", *enc_args,
-                    "-c:a", "aac", "-movflags", "+faststart", str(destination)], check=True)
+    ffmpeg_bin, enc_args, active_encoder = _resolve_ffmpeg_encoder(video_encoder)
+    base_prefix = [
+        ffmpeg_bin, "-y", "-loglevel", "error", "-ss", f"{start_s:.6f}",
+        "-i", str(video), "-t", f"{end_s - start_s:.6f}", "-map", "0:v:0", "-map", "0:a?",
+        "-vf", "scale=1280:-2,fps=30",
+    ]
+    suffix = ["-c:a", "aac", "-movflags", "+faststart", str(destination)]
+    try:
+        subprocess.run([*base_prefix, *enc_args, *suffix], check=True)
+    except subprocess.CalledProcessError:
+        if active_encoder == "libx264":
+            raise
+        # Hardware encoder can still fail at runtime (driver/session limits); retry safely with libx264.
+        print(
+            f"[export] WARNING: {active_encoder} encoding failed at runtime; retrying clip with libx264",
+            file=sys.stderr,
+            flush=True,
+        )
+        fallback_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        fallback_cmd = [
+            fallback_bin, *base_prefix[1:],
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", *suffix,
+        ]
+        subprocess.run(fallback_cmd, check=True)
 
 
 def _reel(clips: list[Path], destination: Path) -> None:

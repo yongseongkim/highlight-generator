@@ -52,7 +52,7 @@ class CreateJobRequest(BaseModel):
     video_name: str = Field(default="input.mp4", min_length=1, max_length=200)
     youtube_url: str | None = None
     sport: str = Field(default="badminton", pattern="^badminton$")
-    detail_backend: str = Field(default="yoloe", pattern="^(yoloe|sam3|none)$")
+    detail_backend: str = Field(default="sam3", pattern="^(sam3|yoloe|none)$")
     target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
 
 

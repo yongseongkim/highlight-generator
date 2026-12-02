@@ -285,18 +285,84 @@ def interpolate_short_gaps(
     return result
 
 
+def _court_corridor_corners(court_polygon: list[list[float]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (top_left, top_right, bot_left, bot_right) sorted by y then x."""
+    pts = np.asarray(court_polygon, dtype=float)
+    order = np.argsort(pts[:, 1])
+    top = pts[order[:2]]
+    bot = pts[order[2:]]
+    top = top[np.argsort(top[:, 0])]
+    bot = bot[np.argsort(bot[:, 0])]
+    return top[0], top[1], bot[0], bot[1]
+
+
+def point_in_court_airborne_volume(
+    x: float,
+    y: float,
+    court_polygon: list[list[float]] | None,
+    *,
+    side_margin_ratio: float = 0.10,
+    airborne_side_margin_ratio: float = 0.05,
+    bottom_margin_ratio: float = 0.06,
+) -> bool:
+    """Return True if (x, y) lies inside the main court's vertical airborne corridor.
+
+    Allows high clears/smashes rising all the way to the top of the frame (y=0)
+    above the main court while blocking shuttles flying on adjacent left/right courts.
+    """
+    if not court_polygon or len(court_polygon) != 4:
+        return True
+    tl, tr, bl, br = _court_corridor_corners(court_polygon)
+    top_y = 0.5 * (tl[1] + tr[1])
+    bot_y = 0.5 * (bl[1] + br[1])
+    court_h = max(bot_y - top_y, 1.0)
+    if y > max(bl[1], br[1]) + bottom_margin_ratio * court_h:
+        return False
+    if y >= top_y:
+        t = min(1.0, max(0.0, (y - top_y) / court_h))
+        xl = float(tl[0] + t * (bl[0] - tl[0]))
+        xr = float(tr[0] + t * (br[0] - tr[0]))
+        margin = side_margin_ratio * max(xr - xl, 1.0)
+        return (xl - margin) <= x <= (xr + margin)
+    # High airborne shuttle above the far baseline: allow vertical rise from anywhere
+    # inside the main court's horizontal span while excluding adjacent side courts.
+    min_x = float(min(tl[0], bl[0]))
+    max_x = float(max(tr[0], br[0]))
+    near_w = max(max_x - min_x, 1.0)
+    margin = airborne_side_margin_ratio * near_w
+    return (min_x - margin) <= x <= (max_x + margin)
+
+
+def filter_points_to_court_volume(
+    points: list[ShuttlePoint],
+    court_polygon: list[list[float]] | None,
+) -> tuple[list[ShuttlePoint], int]:
+    """Filter shuttle observations to the main court airborne volume; return (kept, excluded_count)."""
+    if not court_polygon or len(court_polygon) != 4:
+        return list(points), 0
+    kept = [p for p in points if point_in_court_airborne_volume(p.x, p.y, court_polygon)]
+    return kept, len(points) - len(kept)
+
+
 def _filter_static_shuttle_points(
     observed: list[ShuttlePoint],
     *,
     frame_diag: float,
     window_s: float = 1.0,
     static_radius_ratio: float = 0.008,
+    global_span_s: float = 2.0,
+    global_min_count: int = 3,
 ) -> list[ShuttlePoint]:
-    """Exclude stationary floor/spare shuttles whose position barely changes over >= window_s."""
+    """Exclude stationary floor/spare shuttles using both local window and global spatial clusters.
+
+    Fast-flying shuttles passing over a cell are never suppressed; only repeated
+    low-velocity/isolated detections anchored at the same spot across >= global_span_s
+    (or barely moving within a local window) are removed.
+    """
     if len(observed) < 3:
         return list(observed)
     radius_px = max(6.0, frame_diag * static_radius_ratio)
-    active: list[ShuttlePoint] = []
+    local_active: list[ShuttlePoint] = []
     n = len(observed)
     left = 0
     right = 0
@@ -310,8 +376,56 @@ def _filter_static_shuttle_points(
             max_disp = max(math.hypot(p.x - pt.x, p.y - pt.y) for p in neighbors)
             if max_disp < radius_px:
                 continue
-        active.append(pt)
-    return active
+        local_active.append(pt)
+
+    if len(local_active) < global_min_count:
+        return local_active
+
+    # Global spatial cluster suppression catches intermittent spare shuttles sitting on the floor
+    # that reappear whenever the live shuttle leaves the frame.
+    slow_speed_thresh = frame_diag * 0.045
+    cell_px = max(12.0, frame_diag * 0.012)
+    m = len(local_active)
+    local_speeds: list[float] = []
+    for i, pt in enumerate(local_active):
+        speeds: list[float] = []
+        if i > 0:
+            dt = pt.time_s - local_active[i - 1].time_s
+            if 0.0 < dt <= 0.45:
+                speeds.append(math.hypot(pt.x - local_active[i - 1].x, pt.y - local_active[i - 1].y) / dt)
+        if i + 1 < m:
+            dt = local_active[i + 1].time_s - pt.time_s
+            if 0.0 < dt <= 0.45:
+                speeds.append(math.hypot(local_active[i + 1].x - pt.x, local_active[i + 1].y - pt.y) / dt)
+        local_speeds.append(min(speeds) if speeds else 0.0)
+
+    slow_bins: dict[tuple[int, int], list[float]] = {}
+    for pt, spd in zip(local_active, local_speeds):
+        if spd < slow_speed_thresh:
+            cell = (int(pt.x // cell_px), int(pt.y // cell_px))
+            slow_bins.setdefault(cell, []).append(pt.time_s)
+
+    static_cells: set[tuple[int, int]] = set()
+    for cx, cy in slow_bins:
+        times_in_neighborhood: list[float] = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                times_in_neighborhood.extend(slow_bins.get((cx + dx, cy + dy), ()))
+        if len(times_in_neighborhood) >= global_min_count and (
+            max(times_in_neighborhood) - min(times_in_neighborhood)
+        ) >= global_span_s:
+            static_cells.add((cx, cy))
+
+    if not static_cells:
+        return local_active
+
+    filtered: list[ShuttlePoint] = []
+    for pt, spd in zip(local_active, local_speeds):
+        cell = (int(pt.x // cell_px), int(pt.y // cell_px))
+        if spd < slow_speed_thresh and cell in static_cells:
+            continue
+        filtered.append(pt)
+    return filtered
 
 
 def detect_shuttle_hits(
@@ -319,25 +433,27 @@ def detect_shuttle_hits(
     *,
     width: int = 1920,
     height: int = 1080,
+    court_polygon: list[list[float]] | None = None,
     min_angle_deg: float = 42.0,
     min_speed_surge_ratio: float = 1.85,
     max_gap_s: float = 0.35,
     min_hit_gap_s: float = 0.20,
 ) -> list[ShuttleHit]:
-    """Detect candidate racket-shuttle hit moments from direct observed shuttle points only."""
+    """Detect candidate racket-shuttle hit moments from direct in-court observed shuttle points only."""
     frame_diag = math.hypot(max(width, 1), max(height, 1))
     observed = sorted(
         (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
         key=lambda p: p.frame_index,
     )
-    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
+    in_court, _ = filter_points_to_court_volume(observed, court_polygon)
+    active = _filter_static_shuttle_points(in_court, frame_diag=frame_diag)
     if len(active) < 3:
         return []
 
     min_leg_px = max(5.0, frame_diag * 0.004)
     min_post_speed_px_s = frame_diag * 0.14
-    smash_speed_px_s = frame_diag * 0.42
-    raw_hits: list[ShuttleHit] = []
+    base_smash_speed_px_s = frame_diag * 0.50
+    raw_candidates: list[tuple[ShuttlePoint, float, float, float, float, float]] = []
 
     for p0, p1, p2 in zip(active, active[1:], active[2:]):
         dt1 = p1.time_s - p0.time_s
@@ -362,9 +478,33 @@ def detect_shuttle_hits(
         surged = speed_ratio >= min_speed_surge_ratio and v2 >= min_post_speed_px_s
         if not (turned or surged):
             continue
-        # Smash candidate: fast post-hit flight with downward/steep acceleration or sharp angle.
-        is_smash = v2 >= smash_speed_px_s and (dy2 > 0 or angle_deg >= 60.0)
-        raw_hits.append(
+        raw_candidates.append((p1, angle_deg, v1, v2, speed_ratio, dy2))
+
+    # Non-maximum suppression across close frames keeping the strongest deflection/speed peak.
+    nms: list[tuple[ShuttlePoint, float, float, float, float, float]] = []
+    for cand in raw_candidates:
+        if nms and (cand[0].time_s - nms[-1][0].time_s) < min_hit_gap_s:
+            prev = nms[-1]
+            cand_strength = cand[3] + cand[1] * 4.0
+            prev_strength = prev[3] + prev[1] * 4.0
+            if cand_strength > prev_strength:
+                nms[-1] = cand
+        else:
+            nms.append(cand)
+
+    if not nms:
+        return []
+    # Adaptive smash speed gate prevents flagging 60%+ of routine hits as smashes.
+    post_speeds = [item[3] for item in nms]
+    adaptive_smash_speed = (
+        max(base_smash_speed_px_s, float(np.percentile(post_speeds, 80)))
+        if len(post_speeds) >= 5
+        else base_smash_speed_px_s
+    )
+    hits: list[ShuttleHit] = []
+    for p1, angle_deg, v1, v2, speed_ratio, dy2 in nms:
+        is_smash = v2 >= adaptive_smash_speed and (dy2 > 0 or angle_deg >= 60.0)
+        hits.append(
             ShuttleHit(
                 frame_index=p1.frame_index,
                 time_s=p1.time_s,
@@ -378,18 +518,6 @@ def detect_shuttle_hits(
                 confidence=round(float(p1.confidence), 4),
             )
         )
-
-    # Non-maximum suppression across close frames keeping the strongest deflection/speed peak.
-    hits: list[ShuttleHit] = []
-    for candidate in raw_hits:
-        if hits and (candidate.time_s - hits[-1].time_s) < min_hit_gap_s:
-            prev = hits[-1]
-            cand_strength = candidate.speed_after_px_s + candidate.angle_change_deg * 4.0
-            prev_strength = prev.speed_after_px_s + prev.angle_change_deg * 4.0
-            if cand_strength > prev_strength:
-                hits[-1] = candidate
-        else:
-            hits.append(candidate)
     return hits
 
 
@@ -399,17 +527,79 @@ def _default_net_segment(
     height: int,
 ) -> list[list[float]]:
     if court_polygon and len(court_polygon) == 4:
-        pts = np.asarray(court_polygon, dtype=float)
-        # Split polygon into top two and bottom two corners to approximate midline.
-        order = np.argsort(pts[:, 1])
-        top = pts[order[:2]]
-        bot = pts[order[2:]]
-        top = top[np.argsort(top[:, 0])]
-        bot = bot[np.argsort(bot[:, 0])]
-        left_mid = 0.5 * (top[0] + bot[0])
-        right_mid = 0.5 * (top[1] + bot[1])
+        tl, tr, bl, br = _court_corridor_corners(court_polygon)
+        left_mid = 0.5 * (tl + bl)
+        right_mid = 0.5 * (tr + br)
         return [[float(left_mid[0]), float(left_mid[1])], [float(right_mid[0]), float(right_mid[1])]]
     return [[0.0, height * 0.5], [float(width), height * 0.5]]
+
+
+def _count_longitudinal_exchanges(
+    active: list[ShuttlePoint],
+    net_segment: list[list[float]],
+    *,
+    court_polygon: list[list[float]] | None,
+    height: int,
+    max_gap_s: float = 0.75,
+) -> int:
+    """Count sustained longitudinal depth reversals along the court axis.
+
+    Catches high clears and jump smashes that stay above the 2D floor net line in
+    rear-camera perspective and would otherwise register 0 floor-net crossings.
+    """
+    if len(active) < 3:
+        return 0
+    (ax, ay), (bx, by) = net_segment
+    dx, dy = bx - ax, by - ay
+    seg_len = math.hypot(dx, dy)
+    if seg_len <= 1e-6:
+        return 0
+    # Unit normal to the net segment points along court depth.
+    nx, ny = -dy / seg_len, dx / seg_len
+    if court_polygon and len(court_polygon) == 4:
+        tl, tr, bl, br = _court_corridor_corners(court_polygon)
+        top_mid = 0.5 * (tl + tr)
+        bot_mid = 0.5 * (bl + br)
+        court_depth_px = max(float(math.hypot(bot_mid[0] - top_mid[0], bot_mid[1] - top_mid[1])), 60.0)
+    else:
+        court_depth_px = max(height * 0.45, 60.0)
+    min_travel_px = max(24.0, court_depth_px * 0.14)
+
+    exchanges = 0
+    direction = 0  # +1 increasing s, -1 decreasing s
+    extreme = active[0].x * nx + active[0].y * ny
+    anchor = extreme
+    prev_t = active[0].time_s
+    for pt in active[1:]:
+        s = pt.x * nx + pt.y * ny
+        if (pt.time_s - prev_t) > max_gap_s:
+            direction = 0
+            anchor = extreme = s
+            prev_t = pt.time_s
+            continue
+        prev_t = pt.time_s
+        if direction == 0:
+            if s - anchor >= min_travel_px:
+                direction = 1
+                extreme = s
+            elif anchor - s >= min_travel_px:
+                direction = -1
+                extreme = s
+        elif direction == 1:
+            if s > extreme:
+                extreme = s
+            elif extreme - s >= min_travel_px:
+                exchanges += 1
+                direction = -1
+                extreme = s
+        else:
+            if s < extreme:
+                extreme = s
+            elif s - extreme >= min_travel_px:
+                exchanges += 1
+                direction = 1
+                extreme = s
+    return exchanges
 
 
 def count_net_crossings(
@@ -421,13 +611,14 @@ def count_net_crossings(
     court_polygon: list[list[float]] | None = None,
     max_gap_s: float = 0.55,
 ) -> int:
-    """Count direct observed shuttle transitions across the net line (ignoring static shuttles)."""
+    """Count direct in-court shuttle exchanges via floor net line AND airborne longitudinal reversals."""
     frame_diag = math.hypot(max(width, 1), max(height, 1))
     observed = sorted(
         (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
         key=lambda p: p.frame_index,
     )
-    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
+    in_court, _ = filter_points_to_court_volume(observed, court_polygon)
+    active = _filter_static_shuttle_points(in_court, frame_diag=frame_diag)
     if len(active) < 2:
         return 0
     seg = net_segment if (net_segment and len(net_segment) == 2) else _default_net_segment(court_polygon, width, height)
@@ -437,7 +628,7 @@ def count_net_crossings(
     if seg_len <= 1e-6:
         return 0
     margin_px = max(4.0, frame_diag * 0.004)
-    crossings = 0
+    floor_crossings = 0
     prev_side = 0
     prev_t = -math.inf
     for pt in active:
@@ -446,10 +637,16 @@ def count_net_crossings(
             continue
         side = 1 if signed_dist > 0 else -1
         if prev_side != 0 and side != prev_side and (pt.time_s - prev_t) <= max_gap_s:
-            crossings += 1
+            floor_crossings += 1
         prev_side = side
         prev_t = pt.time_s
-    return crossings
+    airborne_exchanges = _count_longitudinal_exchanges(
+        active,
+        seg,
+        court_polygon=court_polygon,
+        height=height,
+    )
+    return max(floor_crossings, airborne_exchanges)
 
 
 def detect_shuttle_rallies(
@@ -460,28 +657,47 @@ def detect_shuttle_rallies(
     height: int = 1080,
     net_segment: list[list[float]] | None = None,
     court_polygon: list[list[float]] | None = None,
-    max_inactive_gap_s: float = 2.2,
+    max_inactive_gap_s: float = 1.35,
     min_duration_s: float = 1.2,
     min_observed_points: int = 4,
 ) -> tuple[list[ShuttleHit], list[ShuttleRally]]:
-    """Segment active shuttle flight intervals into unverified rally candidates and hit events."""
+    """Segment active in-court shuttle flight intervals into unverified rally candidates and hits."""
     frame_diag = math.hypot(max(width, 1), max(height, 1))
     observed = sorted(
         (p for p in points if p.visibility == 1 and p.observation_kind == "observed"),
         key=lambda p: p.frame_index,
     )
     interpolated = [p for p in points if p.visibility == 1 and p.observation_kind == "interpolated"]
-    active = _filter_static_shuttle_points(observed, frame_diag=frame_diag)
-    hits = detect_shuttle_hits(active, width=width, height=height)
+    in_court, _ = filter_points_to_court_volume(observed, court_polygon)
+    active = _filter_static_shuttle_points(in_court, frame_diag=frame_diag)
+    hits = detect_shuttle_hits(active, width=width, height=height, court_polygon=court_polygon)
     if len(active) < min_observed_points:
         return hits, []
 
+    # Split groups both on missing-shuttle gaps (> max_inactive_gap_s) and sustained slow lulls
+    # (e.g., walking/picking up shuttle without real flight velocity).
+    slow_lull_speed = frame_diag * 0.04
+    max_slow_lull_s = 1.4
     groups: list[list[ShuttlePoint]] = [[active[0]]]
+    slow_run_start: float | None = None
     for pt in active[1:]:
-        if pt.time_s - groups[-1][-1].time_s <= max_inactive_gap_s:
-            groups[-1].append(pt)
-        else:
+        prev = groups[-1][-1]
+        dt = pt.time_s - prev.time_s
+        if dt > max_inactive_gap_s:
             groups.append([pt])
+            slow_run_start = None
+            continue
+        spd = math.hypot(pt.x - prev.x, pt.y - prev.y) / max(dt, 1e-6)
+        if spd < slow_lull_speed:
+            if slow_run_start is None:
+                slow_run_start = prev.time_s
+            elif (pt.time_s - slow_run_start) >= max_slow_lull_s:
+                groups.append([pt])
+                slow_run_start = None
+                continue
+        else:
+            slow_run_start = None
+        groups[-1].append(pt)
 
     min_path_px = frame_diag * 0.12
     rallies: list[ShuttleRally] = []
@@ -587,33 +803,47 @@ def shuttle_features_for_interval(
     start_s: float,
     end_s: float,
 ) -> dict[str, Any]:
-    """Summarize TrackNetV3 observations inside [start_s, end_s] for highlight ranking."""
+    """Summarize in-court active TrackNetV3 density & flight ratio inside [start_s, end_s]."""
     empty = {
         "shuttle_observed_points": 0,
         "shuttle_interpolated_points": 0,
         "shuttle_hit_count": 0,
+        "shuttle_hits_per_s": 0.0,
         "shuttle_smash_count": 0,
         "shuttle_net_crossings": 0,
+        "shuttle_active_ratio": 0.0,
         "shuttle_peak_speed_px_s": 0.0,
         "shuttle_score": 0.0,
     }
     if not analysis or end_s <= start_s:
         return empty
+    duration_s = max(end_s - start_s, 1e-6)
     width = int(analysis.get("width") or 1920)
     height = int(analysis.get("height") or 1080)
     frame_diag = math.hypot(max(width, 1), max(height, 1))
+    court_polygon = analysis.get("court_polygon")
+
     raw_points = [
         ShuttlePoint(**p) if isinstance(p, dict) else p
         for p in analysis.get("points", [])
         if start_s <= (p["time_s"] if isinstance(p, dict) else p.time_s) <= end_s
     ]
-    observed = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "observed"]
+    observed_all = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "observed"]
     interpolated = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "interpolated"]
-    hits = [
-        h
-        for h in analysis.get("hits", [])
-        if start_s <= (h["time_s"] if isinstance(h, dict) else h.time_s) <= end_s
-    ]
+    observed_in_court, _ = filter_points_to_court_volume(observed_all, court_polygon)
+    active = _filter_static_shuttle_points(observed_in_court, frame_diag=frame_diag)
+
+    hits = []
+    for h in analysis.get("hits", []):
+        ht = h["time_s"] if isinstance(h, dict) else h.time_s
+        if not (start_s <= ht <= end_s):
+            continue
+        hx = h["x"] if isinstance(h, dict) else h.x
+        hy = h["y"] if isinstance(h, dict) else h.y
+        if not point_in_court_airborne_volume(float(hx), float(hy), court_polygon):
+            continue
+        hits.append(h)
+
     smash_count = sum(
         1 for h in hits if (h["is_smash_candidate"] if isinstance(h, dict) else h.is_smash_candidate)
     )
@@ -621,32 +851,99 @@ def shuttle_features_for_interval(
         ((h["speed_after_px_s"] if isinstance(h, dict) else h.speed_after_px_s) for h in hits),
         default=0.0,
     )
-    if peak_speed <= 0.0 and len(observed) >= 2:
-        for a, b in zip(observed, observed[1:]):
+    active_flight_s = 0.0
+    if len(active) >= 2:
+        min_flight_spd = frame_diag * 0.04
+        for a, b in zip(active, active[1:]):
             dt = b.time_s - a.time_s
             if 0.0 < dt <= 0.5:
-                peak_speed = max(peak_speed, math.hypot(b.x - a.x, b.y - a.y) / dt)
+                spd = math.hypot(b.x - a.x, b.y - a.y) / dt
+                peak_speed = max(peak_speed, spd)
+                if spd >= min_flight_spd:
+                    active_flight_s += dt
+    active_ratio = min(1.0, active_flight_s / duration_s)
     crossings = count_net_crossings(
-        observed,
+        active,
         analysis.get("net"),
         width=width,
         height=height,
-        court_polygon=analysis.get("court_polygon"),
+        court_polygon=court_polygon,
     )
-    hit_term = -math.expm1(-len(hits) / 5.0)
-    cross_term = -math.expm1(-crossings / 4.0)
+
+    # Density-based terms prevent bloated 30s dead-time clips from outscoring crisp 15s rallies.
+    hits_per_s = len(hits) / max(duration_s, 1.0)
+    crossings_per_s = crossings / max(duration_s, 1.0)
+    hit_density_term = -math.expm1(-hits_per_s / 0.45)
+    cross_density_term = -math.expm1(-crossings_per_s / 0.35)
     smash_term = -math.expm1(-smash_count / 1.5)
-    speed_norm = min(1.0, peak_speed / max(frame_diag * 0.55, 1.0))
-    score = 0.35 * hit_term + 0.30 * cross_term + 0.20 * smash_term + 0.15 * speed_norm
+    speed_norm = min(1.0, peak_speed / max(frame_diag * 0.65, 1.0))
+    raw_quality = 0.35 * hit_density_term + 0.30 * cross_density_term + 0.20 * smash_term + 0.15 * speed_norm
+    # Active-flight damper sharply penalizes clips that are mostly dead time/walking.
+    active_factor = 0.25 + 0.75 * active_ratio
+    score = raw_quality * active_factor
     return {
-        "shuttle_observed_points": len(observed),
+        "shuttle_observed_points": len(active),
         "shuttle_interpolated_points": len(interpolated),
         "shuttle_hit_count": len(hits),
+        "shuttle_hits_per_s": round(float(hits_per_s), 3),
         "shuttle_smash_count": smash_count,
         "shuttle_net_crossings": crossings,
+        "shuttle_active_ratio": round(float(active_ratio), 4),
         "shuttle_peak_speed_px_s": round(float(peak_speed), 2),
         "shuttle_score": round(float(max(0.0, min(1.0, score))), 4),
     }
+
+
+def reanalyze_shuttle_analysis(
+    analysis: dict[str, Any],
+    *,
+    court_polygon: list[list[float]] | None = None,
+    net_segment: list[list[float]] | None = None,
+) -> dict[str, Any]:
+    """Re-run court volume filtering, static suppression, hits, and rallies on cached points.
+
+    Allows existing *_shuttle.json caches to pick up updated court boundaries and
+    filtering rules in milliseconds without re-running GPU TrackNetV3 inference.
+    """
+    updated = dict(analysis)
+    width = int(updated.get("width") or 1920)
+    height = int(updated.get("height") or 1080)
+    duration_s = float(updated.get("duration_s") or 0.0)
+    if duration_s <= 0.0 and updated.get("fps") and updated.get("frames"):
+        duration_s = float(updated["frames"]) / float(updated["fps"])
+    poly = court_polygon if court_polygon is not None else updated.get("court_polygon")
+    net = net_segment if net_segment is not None else updated.get("net")
+    raw_points = [ShuttlePoint(**p) if isinstance(p, dict) else p for p in updated.get("points", [])]
+    if not raw_points:
+        return updated
+    observed = [p for p in raw_points if p.visibility == 1 and p.observation_kind == "observed"]
+    in_court, excluded_court = filter_points_to_court_volume(observed, poly)
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    active = _filter_static_shuttle_points(in_court, frame_diag=frame_diag)
+    excluded_static = len(in_court) - len(active)
+    hits, rallies = detect_shuttle_rallies(
+        raw_points,
+        duration_s,
+        width=width,
+        height=height,
+        net_segment=net,
+        court_polygon=poly,
+    )
+    updated["court_polygon"] = poly
+    updated["net"] = net
+    updated["hits"] = [asdict(h) for h in hits]
+    updated["rallies"] = [asdict(r) for r in rallies]
+    updated["summary"] = {
+        **dict(updated.get("summary") or {}),
+        "observed_points": len(observed),
+        "in_court_active_points": len(active),
+        "excluded_outside_court_points": excluded_court,
+        "excluded_static_points": excluded_static,
+        "hit_count": len(hits),
+        "smash_candidate_count": sum(1 for h in hits if h.is_smash_candidate),
+        "rally_count": len(rallies),
+    }
+    return updated
 
 
 def compute_median_background(
@@ -799,6 +1096,10 @@ def track_video_shuttle(
         capture.release()
 
     duration_s = frame_index / fps if frame_index > 0 else 0.0
+    in_court_direct, excluded_outside_court = filter_points_to_court_volume(direct_points, court_polygon)
+    frame_diag = math.hypot(max(width, 1), max(height, 1))
+    active_direct = _filter_static_shuttle_points(in_court_direct, frame_diag=frame_diag)
+    excluded_static = len(in_court_direct) - len(active_direct)
     all_points = interpolate_short_gaps(direct_points, max_gap_frames=interpolate_max_gap, fps=fps / stride)
     hits, rallies = detect_shuttle_rallies(
         all_points,
@@ -837,6 +1138,9 @@ def track_video_shuttle(
         },
         "summary": {
             "observed_points": len(direct_points),
+            "in_court_active_points": len(active_direct),
+            "excluded_outside_court_points": excluded_outside_court,
+            "excluded_static_points": excluded_static,
             "interpolated_points": len(all_points) - len(direct_points),
             "hit_count": len(hits),
             "smash_candidate_count": sum(1 for h in hits if h.is_smash_candidate),

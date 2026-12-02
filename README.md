@@ -8,7 +8,7 @@
 분석 엔진(`worker/highlight/`)은 영상에서 선수의 움직임과 객체 단서를 추출해 후보 구간을 선정합니다.
 
 1. **코트 영역 지정**: 미리보기 프레임에서 대상 코트의 네 모서리(`court.json`)를 지정해, 발 위치가 코트 안에 있는 선수만 분석 대상으로 남깁니다.
-2. **포즈·객체·셔틀·오디오 분석**: GPU(CUDA/MPS)로 배치 `YOLO11-pose`(선택적 CUDA TensorRT FP16)와 오픈 어휘 `YOLOE`(기본; `SAM 3`는 선택 비교용 유지)를 실행하고, 선택적 `TrackNetV3` 셔틀 궤적 추적과 CPU 오디오 DSP(타구음 피크·랠리 리듬·환호)로 단서를 보강합니다.
+2. **포즈·객체·셔틀·오디오 분석**: GPU(CUDA/MPS)로 배치 `YOLO11-pose`(선택적 CUDA TensorRT FP16)와 `SAM 3`(기본; `YOLOE`·로컬 `YOLO` 선택 가능)를 실행하고, 선택적 `TrackNetV3` 주 코트 상공 셔틀 추적과 CPU 오디오 DSP(타구음 피크·랠리 리듬·환호)로 단서를 보강합니다.
 3. **후보 구간 생성**: 코트 안 강한 움직임 확장(`--motion-seeds`)과 `TrackNetV3` 셔틀 랠리 보정, 또는 입력 이벤트(`--events`)로 플레이 구간을 구성합니다. 포즈가 놓친 구간은 OpenCV 움직임과 독립 탐색(`highlight-discover`)으로 보완합니다.
 4. **순위 선정·출력**: 포즈·동작 패턴·셔틀 타구/네트 왕복·오디오·선택적 Vision API(VLM) 리랭킹으로 순위를 매겨 예산에 맞춰 MP4 클립(`libx264`/`h264_nvenc`/`h264_videotoolbox`), 합본, 검토용 JSON/HTML을 생성합니다.
 

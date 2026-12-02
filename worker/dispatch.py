@@ -36,7 +36,7 @@ class WorkerJobSpec:
     output_dir: Path | None = None
     video_name: str = "input.mp4"
     sport: str = "badminton"
-    detail_backend: str = "yoloe"
+    detail_backend: str = "sam3"
     shuttle_model: str | None = None
     enable_audio: bool = True
     pose_batch_size: int = 0

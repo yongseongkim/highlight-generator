@@ -31,9 +31,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--post-seconds", type=float, default=3, help="badminton: context after a pose peak")
     parser.add_argument(
         "--detail-backend",
-        choices=["yoloe", "sam3", "yolo", "none"],
-        default="yoloe",
-        help="badminton: keyframe object detector (default: yoloe; sam3 retained as opt-in comparison)",
+        choices=["sam3", "yoloe", "yolo", "none"],
+        default="sam3",
+        help="badminton: keyframe object detector (default: sam3; yoloe/yolo/none opt-in)",
     )
     parser.add_argument(
         "--yoloe-model",

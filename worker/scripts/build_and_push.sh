@@ -11,14 +11,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${1:-highlight-worker:local}"
 PUSH_FLAG="${2:-}"
 
-for weight in "models/yolo11s-pose.pt" "models/yoloe-11s-seg.pt"; do
+for weight in "models/yolo11s-pose.pt" "models/sam3.pt"; do
     if [[ ! -f "${REPO_ROOT}/${weight}" ]]; then
         echo "ERROR: Required model checkpoint is missing: ${REPO_ROOT}/${weight}" >&2
         echo "Download models before building the pre-baked worker image (see worker/README.md)." >&2
         exit 1
     fi
 done
-for opt_weight in "models/tracknetv3.pt" "models/sam3.pt"; do
+for opt_weight in "models/tracknetv3.pt" "models/yoloe-11s-seg.pt"; do
     if [[ -f "${REPO_ROOT}/${opt_weight}" ]]; then
         echo "Including optional checkpoint: ${opt_weight}"
     fi
