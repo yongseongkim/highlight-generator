@@ -24,6 +24,7 @@ from typing import Any
 import imageio_ffmpeg
 import numpy as np
 
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.pose import file_identity
 
 DEFAULT_SAMPLE_RATE = 16000
@@ -418,9 +419,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.sample_rate < 4000:
         parser.error("--sample-rate must be >= 4000")
     result = analyze_video_audio(args.video, sample_rate=args.sample_rate)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = args.out_dir / f"{args.video.stem}_audio.json"
-    out_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    out_path = write_json_atomic(args.out_dir / f"{args.video.stem}_audio.json", result)
     summary = result["summary"]
     print(
         f"audio    has_audio={result['has_audio']}, {summary['hit_count']} hit(s) "

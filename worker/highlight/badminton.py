@@ -16,6 +16,7 @@ from worker.contracts import CLI_DETAIL_BACKENDS, DEFAULT_DETAIL_BACKEND
 from worker.highlight import extract_pose
 from worker.highlight.badminton_events import Moment, keyframe_plan, rank_moments
 from worker.highlight.court import inspect_court
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.objects import DEFAULT_YOLOE_MODEL, YoloEObjects, YoloObjects, require_yoloe_weights
 from worker.highlight.pose import load_poses
 from worker.highlight.sam import Sam3, require_weights
@@ -211,8 +212,7 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
             court_path=args.court,
             stride=args.shuttle_stride,
         )
-        shuttle_path = args.out_dir / f"{args.video.stem}_shuttle.json"
-        shuttle_path.write_text(json.dumps(shuttle_result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        shuttle_path = write_json_atomic(args.out_dir / f"{args.video.stem}_shuttle.json", shuttle_result)
         shuttle_evidence_name = shuttle_path.name
         shuttle_summary = shuttle_result["summary"]
         timings["shuttle_stage_s"] = time.perf_counter() - t0
@@ -254,6 +254,5 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
                         "Tiny shuttle detection and the lower pose resolution require accuracy validation."],
         "windows": windows,
     }
-    json_path = args.out_dir / f"{args.video.stem}_highlights.json"
-    json_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    json_path = write_json_atomic(args.out_dir / f"{args.video.stem}_highlights.json", result)
     print(f"saved {json_path}")

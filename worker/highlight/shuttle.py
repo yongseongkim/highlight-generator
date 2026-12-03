@@ -30,6 +30,7 @@ import torch.nn as nn
 from worker.highlight.court import load_net, load_polygon
 from worker.highlight.extract_pose import MODELS_DIR
 from worker.highlight.game_units import SportEvent
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.pose import file_identity
 from worker.highlight.video import resolve_device
 
@@ -1295,9 +1296,7 @@ def main(argv: list[str] | None = None) -> None:
         batch_size=args.batch_size,
         interpolate_max_gap=args.interpolate_gap,
     )
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = args.out_dir / f"{args.video.stem}_shuttle.json"
-    out_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    out_path = write_json_atomic(args.out_dir / f"{args.video.stem}_shuttle.json", result)
     summary = result["summary"]
     print(
         f"shuttle  {summary['observed_points']} observed (+{summary['interpolated_points']} interpolated), "

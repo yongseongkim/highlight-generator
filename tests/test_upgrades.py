@@ -18,6 +18,7 @@ from worker.dispatch import WorkerJobSpec
 from worker.highlight.audio import analyze_audio_waveform, audio_features_for_interval
 from worker.highlight.extract_pose import _iter_batches
 from worker.highlight.game_units import GameUnit, SportEvent, refine_motion_units_with_shuttle, score_units, select_units
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.model_evidence import validate_stream
 from worker.highlight.objects import YoloEObjects, require_yoloe_weights
 from worker.highlight.patterns import ClipExporter
@@ -840,6 +841,24 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         self.assertEqual(len(ok_cmds), 1)
         self.assertIn("h264_nvenc", ok_cmds[0])
         self.assertEqual(ok_warn.getvalue(), "")
+
+    def test_write_json_atomic_replaces_cleanly_and_preserves_existing_file_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "nested" / "cache.json"
+            write_json_atomic(target, {"version": 1, "items": [1, 2]})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 1, "items": [1, 2]})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
+
+            # Idempotent overwrite converges cleanly to the new payload with no temp leftovers.
+            write_json_atomic(target, {"version": 2, "label": "배드민턴"}, ensure_ascii=False)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 2, "label": "배드민턴"})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
+
+            # Serialization failure (NaN rejected by allow_nan=False) preserves existing file and leaves no .tmp file.
+            with self.assertRaises(ValueError):
+                write_json_atomic(target, {"bad": float("nan")})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 2, "label": "배드민턴"})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
 
 
 if __name__ == "__main__":

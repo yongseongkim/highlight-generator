@@ -21,6 +21,7 @@ from worker.contracts import DEFAULT_VIDEO_ENCODER, VIDEO_ENCODERS, validate_vlm
 from worker.highlight.activity import activity_events, court_activity
 from worker.highlight.audio import analyze_video_audio, load_audio_evidence
 from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.game_units import (
     SportEvent,
     badminton_units,
@@ -302,13 +303,11 @@ def main(argv: list[str] | None = None) -> None:
     timings["interest_ranking_s"] = time.perf_counter() - t0
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if audio_analysis is not None and args.audio_evidence is None:
-        audio_out = args.out_dir / f"{args.video.stem}_audio.json"
-        audio_out.write_text(json.dumps(audio_analysis, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        audio_out = write_json_atomic(args.out_dir / f"{args.video.stem}_audio.json", audio_analysis)
         audio_saved_name = audio_out.name
     vlm_saved_name = None
     if vlm_report is not None:
-        vlm_out = args.out_dir / "vlm_review.json"
-        vlm_out.write_text(json.dumps(vlm_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        vlm_out = write_json_atomic(args.out_dir / "vlm_review.json", vlm_report, ensure_ascii=False)
         vlm_saved_name = vlm_out.name
 
     t0 = time.perf_counter()
@@ -369,8 +368,7 @@ def main(argv: list[str] | None = None) -> None:
             "Whole-unit selection never cuts a rally to fit a budget; verification is separate from ranking."
         ),
     }
-    json_path = args.out_dir / f"{args.video.stem}_plays.json"
-    json_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    json_path = write_json_atomic(args.out_dir / f"{args.video.stem}_plays.json", report)
     write_review(args.out_dir / "review.html", report)
     print(f"units    {len(selected)} selected / {len(units)} total ({sum(u.end_s - u.start_s for u in selected):.1f}s)")
     print(f"saved    {json_path}")
