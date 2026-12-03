@@ -31,7 +31,7 @@ from worker.highlight.game_units import (
 )
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from worker.highlight.patterns import _reel, cut_review_clip, load_evidence
+from worker.highlight.patterns import ClipExporter, _reel, load_evidence
 from worker.highlight.pose import file_identity, load_poses
 from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
@@ -313,11 +313,12 @@ def main(argv: list[str] | None = None) -> None:
 
     t0 = time.perf_counter()
     clips, windows = [], []
+    exporter = None if args.no_clips else ClipExporter(args.video_encoder)
     for i, unit in enumerate(selected, 1):
         window = {**asdict(unit), "boundary_status": unit.boundary_status}
-        if not args.no_clips:
+        if exporter is not None:
             clip = args.out_dir / f"{args.video.stem}_play{i}_{unit.unit_type}.mp4"
-            cut_review_clip(args.video, unit.start_s, unit.end_s, clip, video_encoder=args.video_encoder)
+            exporter.cut_clip(args.video, unit.start_s, unit.end_s, clip)
             window["clip"] = clip.name
             clips.append(clip)
         windows.append(window)

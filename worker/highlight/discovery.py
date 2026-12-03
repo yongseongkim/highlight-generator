@@ -20,7 +20,7 @@ from worker.highlight.fusion_signals import PROFILES, PoseIndex
 from worker.highlight.discovery_objects import ObjectScout
 from worker.highlight.model_evidence import document, load_streams, unique_streams
 from worker.highlight.model_mix import align_streams, annotate_units, coverage as model_coverage, motion_seeds as model_motion_seeds, observation_rows
-from worker.highlight.patterns import _cut_review_clip, load_evidence
+from worker.highlight.patterns import ClipExporter, load_evidence
 
 
 def dump(path: Path, data) -> None:
@@ -190,9 +190,10 @@ def main(argv: list[str] | None = None) -> None:
          "fresh_sam_details": executor.details if executor else [], "new_inference_calls": timing["sam_calls"]})
     export_started = time.perf_counter()
     if args.export_clips:
+        exporter = ClipExporter()
         for unit in units:
             name = unit["candidate_id"]+".mp4"
-            _cut_review_clip(args.video, unit["start_s"], unit["end_s"], args.out_dir/name)
+            exporter.cut_clip(args.video, unit["start_s"], unit["end_s"], args.out_dir/name)
             unit["clip"] = name
     timing.update(clip_export_s=time.perf_counter()-export_started, total_s=time.perf_counter()-started)
     report = {"schema_version": 1, "pipeline": "independent_discovery", "video": meta["video"],

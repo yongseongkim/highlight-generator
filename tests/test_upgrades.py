@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
 import io
 import json
 import math
@@ -21,7 +20,7 @@ from worker.highlight.extract_pose import _iter_batches
 from worker.highlight.game_units import GameUnit, SportEvent, refine_motion_units_with_shuttle, score_units, select_units
 from worker.highlight.model_evidence import validate_stream
 from worker.highlight.objects import YoloEObjects, require_yoloe_weights
-from worker.highlight.patterns import cut_review_clip, reset_encoder_cache, resolve_ffmpeg_encoder
+from worker.highlight.patterns import ClipExporter
 from worker.highlight.pose import PoseDetector, default_pose_batch_size, export_pose_tensorrt
 from worker.highlight.shuttle import (
     ShuttlePoint,
@@ -764,50 +763,83 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         self.assertAlmostEqual(u_shuttle.start_s, 79.0, places=2)
         self.assertAlmostEqual(u_shuttle.end_s, 91.2, places=2)
 
-    def test_nvenc_fallback_when_bundled_ffmpeg_lacks_nvenc_and_runtime_retry(self):
-        reset_encoder_cache()
-        with patch("worker.highlight.patterns.shutil.which", return_value=None), patch(
-            "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
-        ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=False):
-            binary, args, active = resolve_ffmpeg_encoder("h264_nvenc")
-        self.assertEqual(binary, "/bundled/ffmpeg")
-        self.assertEqual(active, "libx264")
-        self.assertIn("libx264", args)
+    def test_clip_exporter_falls_back_once_when_encoder_unavailable_and_on_runtime_error(self):
+        with self.assertRaises(ValueError):
+            ClipExporter("invalid_encoder")
 
-        # Runtime NVENC failure retries cleanly with libx264 instead of crashing,
-        # and subsequent clips go straight to libx264 without repeating the failure.
-        reset_encoder_cache()
-        calls = []
+        # 1) Unavailable NVENC falls back to libx264, warns once across 3 clips, and probes once.
+        warn_buf = io.StringIO()
+        probe_calls: list[tuple[str, str]] = []
+        run_cmds: list[list[str]] = []
 
-        def fake_run(cmd, check=True):
-            calls.append(cmd)
+        def fake_probe(binary: str, encoder: str) -> bool:
+            probe_calls.append((binary, encoder))
+            return False
+
+        def fake_ok_run(cmd: list[str], check: bool = True) -> None:
+            run_cmds.append(list(cmd))
+
+        exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg=None,
+            encoder_probe=fake_probe,
+            runner=fake_ok_run,
+            warn_stream=warn_buf,
+        )
+        for idx in range(3):
+            exporter.cut_clip(Path("in.mp4"), float(idx), float(idx + 5), Path(f"out_{idx}.mp4"))
+        self.assertEqual(len(probe_calls), 1)
+        self.assertEqual(len(run_cmds), 3)
+        self.assertTrue(all("libx264" in cmd and cmd[0] == "/bundled/ffmpeg" for cmd in run_cmds))
+        warnings = [line for line in warn_buf.getvalue().splitlines() if "falling back to libx264" in line]
+        self.assertEqual(len(warnings), 1)
+
+        # 2) Supported system NVENC fails at runtime -> retries clip 1 with libx264, warns once,
+        # and clip 2 goes straight to libx264 without repeating the failed NVENC invocation.
+        rt_warn = io.StringIO()
+        rt_cmds: list[list[str]] = []
+
+        def fake_failing_nvenc(cmd: list[str], check: bool = True) -> None:
+            rt_cmds.append(list(cmd))
             if "h264_nvenc" in cmd:
                 raise subprocess.CalledProcessError(8, cmd)
 
-        with patch("worker.highlight.patterns.shutil.which", return_value="/usr/bin/ffmpeg"), patch(
-            "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
-        ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=True), patch(
-            "worker.highlight.patterns.subprocess.run", side_effect=fake_run
-        ):
-            cut_review_clip(Path("in.mp4"), 1.0, 5.0, Path("out1.mp4"), video_encoder="h264_nvenc")
-            cut_review_clip(Path("in.mp4"), 6.0, 10.0, Path("out2.mp4"), video_encoder="h264_nvenc")
-        self.assertEqual(len(calls), 3)
-        self.assertIn("h264_nvenc", calls[0])
-        self.assertIn("libx264", calls[1])
-        self.assertIn("libx264", calls[2])
+        rt_exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg="/usr/bin/ffmpeg",
+            encoder_probe=lambda binary, enc: binary == "/usr/bin/ffmpeg" and enc == "h264_nvenc",
+            runner=fake_failing_nvenc,
+            warn_stream=rt_warn,
+        )
+        rt_exporter.cut_clip(Path("in.mp4"), 1.0, 5.0, Path("out1.mp4"))
+        rt_exporter.cut_clip(Path("in.mp4"), 6.0, 10.0, Path("out2.mp4"))
+        self.assertEqual(len(rt_cmds), 3)
+        self.assertEqual(rt_cmds[0][0], "/usr/bin/ffmpeg")
+        self.assertIn("h264_nvenc", rt_cmds[0])
+        self.assertEqual(rt_cmds[1][0], "/bundled/ffmpeg")
+        self.assertIn("libx264", rt_cmds[1])
+        self.assertEqual(rt_cmds[2][0], "/bundled/ffmpeg")
+        self.assertIn("libx264", rt_cmds[2])
+        rt_warnings = [line for line in rt_warn.getvalue().splitlines() if "retrying clip with libx264" in line]
+        self.assertEqual(len(rt_warnings), 1)
 
-    def test_nvenc_fallback_warning_emits_once_across_multiple_clips(self):
-        reset_encoder_cache()
-        stderr_buf = io.StringIO()
-        with patch("worker.highlight.patterns.shutil.which", return_value=None), patch(
-            "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
-        ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=False), patch(
-            "worker.highlight.patterns.subprocess.run"
-        ), redirect_stderr(stderr_buf):
-            for idx in range(3):
-                cut_review_clip(Path("in.mp4"), float(idx), float(idx + 5), Path(f"out_{idx}.mp4"), video_encoder="h264_nvenc")
-        warnings = [line for line in stderr_buf.getvalue().splitlines() if "falling back to libx264" in line]
-        self.assertEqual(len(warnings), 1)
+        # 3) Opposite case: when NVENC succeeds, no fallback and no warning are emitted.
+        ok_warn = io.StringIO()
+        ok_cmds: list[list[str]] = []
+        ok_exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg="/usr/bin/ffmpeg",
+            encoder_probe=lambda binary, enc: binary == "/usr/bin/ffmpeg" and enc == "h264_nvenc",
+            runner=lambda cmd, check=True: ok_cmds.append(list(cmd)),
+            warn_stream=ok_warn,
+        )
+        ok_exporter.cut_clip(Path("in.mp4"), 1.0, 5.0, Path("ok.mp4"))
+        self.assertEqual(len(ok_cmds), 1)
+        self.assertIn("h264_nvenc", ok_cmds[0])
+        self.assertEqual(ok_warn.getvalue(), "")
 
 
 if __name__ == "__main__":

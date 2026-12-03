@@ -22,7 +22,7 @@ from worker.highlight.discovery_sam import detail_source
 from worker.highlight.discovery_signals import source_poses, video_metadata
 from worker.highlight.discovery_candidates import select_candidates
 from worker.highlight.fusion_signals import PROFILES, DenseCv, ObjectTracklets, PoseIndex, RateSampler, evidence_packet, mark_stationary_sam, object_observations
-from worker.highlight.patterns import _cut_review_clip, _reel, already_sampled, load_evidence
+from worker.highlight.patterns import ClipExporter, _reel, already_sampled, load_evidence
 from worker.highlight.pose import FramePoses, file_identity
 from worker.highlight.model_evidence import load_streams, document
 from worker.highlight.model_mix import observation_rows, coverage as model_coverage
@@ -435,10 +435,11 @@ def main(argv: list[str] | None = None) -> None:
     dump(args.out_dir / "review_schema.json", REVIEW_SCHEMA)
     t0 = time.perf_counter()
     if full_overlay:
+        exporter = ClipExporter()
         clips = []
         for unit in units:
             path = args.out_dir / f"{unit['candidate_id']}_overlay.mp4"
-            _cut_review_clip(full_overlay, unit["start_s"], unit["end_s"], path)
+            exporter.cut_clip(full_overlay, unit["start_s"], unit["end_s"], path)
             clips.append(path)
         _reel(clips, args.out_dir / "candidate_overlays.mp4")
     timing.update(candidate_export_s=time.perf_counter()-t0, total_s=time.perf_counter()-started)
