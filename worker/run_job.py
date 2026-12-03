@@ -27,6 +27,15 @@ import tempfile
 import time
 from typing import Callable, Mapping
 
+from worker.contracts import (
+    DEFAULT_DETAIL_BACKEND,
+    DEFAULT_SPORT,
+    DEFAULT_VIDEO_ENCODER,
+    VIDEO_ENCODERS,
+    WORKER_DETAIL_BACKENDS,
+    WORKER_SPORTS,
+    validate_vlm_pair,
+)
 from worker.packaging import build_result_tar, collect_output_files, validate_court_config
 from worker.par_io import download_file, redact_url, upload_file, validate_par_url
 from worker.youtube import DEFAULT_YTDLP_FORMAT, download_youtube_video, validate_youtube_url
@@ -53,7 +62,7 @@ class WorkerConfig:
     enable_audio: bool = True
     pose_batch_size: int = 0
     pose_tensorrt: bool = False
-    video_encoder: str = "libx264"
+    video_encoder: str = DEFAULT_VIDEO_ENCODER
     vlm_api_url: str | None = None
     vlm_model: str | None = None
     vlm_api_key: str | None = None
@@ -159,10 +168,10 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--job-id", default=environ.get("JOB_ID", "local"))
     parser.add_argument("--worker-target", default=environ.get("WORKER_TARGET", "local"))
-    parser.add_argument("--sport", default=environ.get("SPORT", "badminton"), choices=["badminton"])
+    parser.add_argument("--sport", default=environ.get("SPORT", DEFAULT_SPORT), choices=list(WORKER_SPORTS))
     parser.add_argument("--device", default=environ.get("DEVICE", "cuda:0"))
     parser.add_argument("--video-name", default=environ.get("VIDEO_NAME", "input.mp4"))
-    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", "sam3"), choices=["sam3", "yoloe", "none"])
+    parser.add_argument("--detail-backend", default=environ.get("DETAIL_BACKEND", DEFAULT_DETAIL_BACKEND), choices=list(WORKER_DETAIL_BACKENDS))
     parser.add_argument("--pose-model", type=Path, default=Path(environ.get("POSE_MODEL", str(models_dir / "yolo11s-pose.pt"))))
     parser.add_argument("--yoloe-model", type=Path, default=Path(environ.get("YOLOE_MODEL", str(models_dir / "yoloe-11s-seg.pt"))))
     parser.add_argument("--sam-model", type=Path, default=Path(environ.get("SAM_MODEL", str(models_dir / "sam3.pt"))))
@@ -181,8 +190,8 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     )
     parser.add_argument(
         "--video-encoder",
-        default=environ.get("VIDEO_ENCODER", "libx264"),
-        choices=["libx264", "h264_nvenc", "h264_videotoolbox"],
+        default=environ.get("VIDEO_ENCODER", DEFAULT_VIDEO_ENCODER),
+        choices=list(VIDEO_ENCODERS),
     )
     parser.add_argument("--vlm-api-url", default=environ.get("VLM_API_URL") or None)
     parser.add_argument("--vlm-model", default=environ.get("VLM_MODEL") or None)
@@ -256,8 +265,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         raise ValueError("Detection counts and budgets must be nonnegative")
     if args.shuttle_stride < 1 or args.pose_batch_size < 0:
         raise ValueError("--shuttle-stride must be positive and --pose-batch-size nonnegative")
-    if bool(args.vlm_api_url) != bool(args.vlm_model):
-        raise ValueError("Specify both --vlm-api-url (VLM_API_URL) and --vlm-model (VLM_MODEL) together")
+    validate_vlm_pair(args.vlm_api_url, args.vlm_model)
     if not 1 <= args.vlm_top_k <= 30 or not 1 <= args.vlm_keyframes <= 6:
         raise ValueError("--vlm-top-k must be in [1, 30] and --vlm-keyframes in [1, 6]")
     if not math.isfinite(args.vlm_weight) or not 0.0 <= args.vlm_weight <= 1.0:

@@ -28,8 +28,9 @@ Standalone `uv` FastAPI + PostgreSQL (`psycopg` v3) service with zero PyTorch/CU
 ## Invariants
 
 - **Keep `backend/` GPU-free**: never add PyTorch, CUDA, Ultralytics, or OpenCV to
-  `backend/pyproject.toml`. Import only stdlib-only helpers from `worker.dispatch`,
-  `worker.packaging`, `worker.run_job`, `worker.youtube`, and `worker.poll_agent`.
+  `backend/pyproject.toml`. Import only stdlib-only helpers from `worker.contracts`,
+  `worker.dispatch`, `worker.packaging`, `worker.run_job`, `worker.youtube`, and
+  `worker.poll_agent`.
 - **PostgreSQL queue safety**: `claim_next_queued_job` must use `FOR UPDATE SKIP LOCKED`
   and clear `worker_env = NULL` in the same transaction so ephemeral PAR tokens are
   never retained in the database. Never expose `worker_env` in `JobRecord.to_public_dict()`.

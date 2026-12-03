@@ -38,6 +38,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 
 | Files under `worker/` | Responsibility |
 | --- | --- |
+| `contracts.py` | Stdlib-only shared option defaults & enums (`detail_backend`, `video_encoder`, `sport`, VLM pair guard) used by `worker/` and `backend/` |
 | `run_job.py`, `packaging.py` | Single-job runner (PAR/YouTube/local), court pre-validation, `result.tar` + `worker_manifest.json` |
 | `par_io.py`, `youtube.py` | Streaming PAR HTTP GET/PUT with token redaction/retries; non-AV1 `yt-dlp` download |
 | `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp`/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |

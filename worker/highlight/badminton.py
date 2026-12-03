@@ -12,6 +12,7 @@ import time
 import cv2
 import numpy as np
 
+from worker.contracts import CLI_DETAIL_BACKENDS, DEFAULT_DETAIL_BACKEND
 from worker.highlight import extract_pose
 from worker.highlight.badminton_events import Moment, keyframe_plan, rank_moments
 from worker.highlight.court import inspect_court
@@ -31,9 +32,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--post-seconds", type=float, default=3, help="badminton: context after a pose peak")
     parser.add_argument(
         "--detail-backend",
-        choices=["sam3", "yoloe", "yolo", "none"],
-        default="sam3",
-        help="badminton: keyframe object detector (default: sam3; yoloe/yolo/none opt-in)",
+        choices=list(CLI_DETAIL_BACKENDS),
+        default=DEFAULT_DETAIL_BACKEND,
+        help=f"badminton: keyframe object detector (default: {DEFAULT_DETAIL_BACKEND}; yoloe/yolo/none opt-in)",
     )
     parser.add_argument(
         "--yoloe-model",

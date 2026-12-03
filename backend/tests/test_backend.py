@@ -593,6 +593,26 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertEqual(asset.status_code, 200)
                 self.assertIn("console.log('ok')", asset.text)
 
+    def test_api_and_model_defaults_match_shared_worker_contracts(self) -> None:
+        from app.main import CreateJobRequest
+        from worker.contracts import DEFAULT_DETAIL_BACKEND, DEFAULT_SPORT, WORKER_DETAIL_BACKENDS
+
+        req = CreateJobRequest()
+        self.assertEqual(req.sport, DEFAULT_SPORT)
+        self.assertEqual(req.detail_backend, DEFAULT_DETAIL_BACKEND)
+        for backend in WORKER_DETAIL_BACKENDS:
+            self.assertEqual(CreateJobRequest(detail_backend=backend).detail_backend, backend)
+
+        rec = JobRecord(
+            id="job-contract-1",
+            requester_email="owner@example.com",
+            title="Match",
+            source_type="upload",
+            video_name="game.mp4",
+        )
+        self.assertEqual(rec.sport, DEFAULT_SPORT)
+        self.assertEqual(rec.detail_backend, DEFAULT_DETAIL_BACKEND)
+
 
 if __name__ == "__main__":
     unittest.main()

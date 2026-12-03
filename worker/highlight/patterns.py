@@ -23,6 +23,7 @@ import cv2
 import imageio_ffmpeg
 import numpy as np
 
+from worker.contracts import DEFAULT_VIDEO_ENCODER, VIDEO_ENCODER_FFMPEG_FLAGS
 from worker.highlight.badminton import analyze_details
 from worker.highlight.badminton_events import Moment, keyframe_plan
 from worker.highlight.candidates import Window
@@ -141,16 +142,11 @@ def _ffmpeg_supports_encoder(ffmpeg_bin: str, encoder: str) -> bool:
 
 def resolve_ffmpeg_encoder(video_encoder: str) -> tuple[str, list[str], str]:
     """Select an FFmpeg binary supporting `video_encoder`, falling back safely to libx264."""
-    encoder_flags = {
-        "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"],
-        "h264_videotoolbox": ["-c:v", "h264_videotoolbox", "-q:v", "65"],
-        "libx264": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
-    }
-    if video_encoder not in encoder_flags:
+    if video_encoder not in VIDEO_ENCODER_FFMPEG_FLAGS:
         raise ValueError(f"Unsupported video_encoder: {video_encoder!r}")
     bundled = imageio_ffmpeg.get_ffmpeg_exe()
-    if video_encoder == "libx264" or video_encoder in _RUNTIME_FAILED_ENCODERS:
-        return bundled, encoder_flags["libx264"], "libx264"
+    if video_encoder == DEFAULT_VIDEO_ENCODER or video_encoder in _RUNTIME_FAILED_ENCODERS:
+        return bundled, list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER]), DEFAULT_VIDEO_ENCODER
     # System ffmpeg (Windows/Linux/macOS) typically ships with NVENC/VideoToolbox whereas
     # imageio_ffmpeg's bundled Linux binary omits h264_nvenc.
     candidates: list[str] = []
@@ -161,13 +157,13 @@ def resolve_ffmpeg_encoder(video_encoder: str) -> tuple[str, list[str], str]:
         candidates.append(bundled)
     for binary in candidates:
         if _ffmpeg_supports_encoder(binary, video_encoder):
-            return binary, encoder_flags[video_encoder], video_encoder
+            return binary, list(VIDEO_ENCODER_FFMPEG_FLAGS[video_encoder]), video_encoder
     _warn_encoder_fallback_once(
         "unavailable",
         video_encoder,
-        f"[export] WARNING: {video_encoder} is unavailable in system/bundled ffmpeg; falling back to libx264",
+        f"[export] WARNING: {video_encoder} is unavailable in system/bundled ffmpeg; falling back to {DEFAULT_VIDEO_ENCODER}",
     )
-    return bundled, encoder_flags["libx264"], "libx264"
+    return bundled, list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER]), DEFAULT_VIDEO_ENCODER
 
 
 _resolve_ffmpeg_encoder = resolve_ffmpeg_encoder
@@ -179,7 +175,7 @@ def cut_review_clip(
     end_s: float,
     destination: Path,
     *,
-    video_encoder: str = "libx264",
+    video_encoder: str = DEFAULT_VIDEO_ENCODER,
 ) -> None:
     """Transcoding discards pre-seek keyframe context; make review clips 720p30."""
     ffmpeg_bin, enc_args, active_encoder = resolve_ffmpeg_encoder(video_encoder)
@@ -205,7 +201,7 @@ def cut_review_clip(
         fallback_bin = imageio_ffmpeg.get_ffmpeg_exe()
         fallback_cmd = [
             fallback_bin, *base_prefix[1:],
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", *suffix,
+            *VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER], *suffix,
         ]
         subprocess.run(fallback_cmd, check=True)
 

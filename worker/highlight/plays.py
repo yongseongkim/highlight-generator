@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import time
 
+from worker.contracts import DEFAULT_VIDEO_ENCODER, VIDEO_ENCODERS, validate_vlm_pair
 from worker.highlight.activity import activity_events, court_activity
 from worker.highlight.audio import analyze_video_audio, load_audio_evidence
 from worker.highlight.court import Court, load_net, load_polygon
@@ -30,7 +31,7 @@ from worker.highlight.game_units import (
 )
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from worker.highlight.patterns import _cut_review_clip, _reel, load_evidence
+from worker.highlight.patterns import _reel, cut_review_clip, load_evidence
 from worker.highlight.pose import file_identity, load_poses
 from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
@@ -130,9 +131,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--vlm-weight", type=float, default=0.5, help="blend weight for VLM score in [0, 1] (default: 0.5)")
     parser.add_argument(
         "--video-encoder",
-        choices=["libx264", "h264_nvenc", "h264_videotoolbox"],
-        default="libx264",
-        help="FFmpeg H.264 encoder for review clips (default: libx264)",
+        choices=list(VIDEO_ENCODERS),
+        default=DEFAULT_VIDEO_ENCODER,
+        help=f"FFmpeg H.264 encoder for review clips (default: {DEFAULT_VIDEO_ENCODER})",
     )
     parser.add_argument("--no-clips", action="store_true")
     parser.add_argument("--reel", action="store_true")
@@ -155,8 +156,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--poses requires --court so other courts cannot contribute")
     if args.sam_evidence and (args.sport != "badminton" or args.poses is None):
         parser.error("--sam-evidence requires badminton and --poses")
-    if bool(args.vlm_api_url) != bool(args.vlm_model):
-        parser.error("Provide both --vlm-api-url and --vlm-model together to enable VLM reranking")
+    try:
+        validate_vlm_pair(args.vlm_api_url, args.vlm_model)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     vlm_config: VlmConfig | None = None
     if args.vlm_api_url and args.vlm_model:
@@ -314,7 +317,7 @@ def main(argv: list[str] | None = None) -> None:
         window = {**asdict(unit), "boundary_status": unit.boundary_status}
         if not args.no_clips:
             clip = args.out_dir / f"{args.video.stem}_play{i}_{unit.unit_type}.mp4"
-            _cut_review_clip(args.video, unit.start_s, unit.end_s, clip, video_encoder=args.video_encoder)
+            cut_review_clip(args.video, unit.start_s, unit.end_s, clip, video_encoder=args.video_encoder)
             window["clip"] = clip.name
             clips.append(clip)
         windows.append(window)

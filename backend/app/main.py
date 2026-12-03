@@ -40,6 +40,12 @@ from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from worker.contracts import (  # noqa: E402
+    DEFAULT_DETAIL_BACKEND,
+    DEFAULT_SPORT,
+    WORKER_DETAIL_BACKENDS,
+    WORKER_SPORTS,
+)
 from worker.dispatch import TargetUnavailableError, WorkerJobSpec, WorkerRouter  # noqa: E402
 from worker.poll_agent import redact_text_urls  # noqa: E402
 from worker.run_job import sanitize_video_name  # noqa: E402
@@ -51,8 +57,11 @@ class CreateJobRequest(BaseModel):
     source_type: str = Field(default="upload", pattern="^(upload|youtube)$")
     video_name: str = Field(default="input.mp4", min_length=1, max_length=200)
     youtube_url: str | None = None
-    sport: str = Field(default="badminton", pattern="^badminton$")
-    detail_backend: str = Field(default="sam3", pattern="^(sam3|yoloe|none)$")
+    sport: str = Field(default=DEFAULT_SPORT, pattern=f"^({'|'.join(WORKER_SPORTS)})$")
+    detail_backend: str = Field(
+        default=DEFAULT_DETAIL_BACKEND,
+        pattern=f"^({'|'.join(WORKER_DETAIL_BACKENDS)})$",
+    )
     target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
 
 
