@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import json
 import math
 from pathlib import Path
@@ -19,7 +21,7 @@ from worker.highlight.extract_pose import _iter_batches
 from worker.highlight.game_units import GameUnit, SportEvent, refine_motion_units_with_shuttle, score_units, select_units
 from worker.highlight.model_evidence import validate_stream
 from worker.highlight.objects import YoloEObjects, require_yoloe_weights
-from worker.highlight.patterns import _cut_review_clip, _ffmpeg_supports_encoder, _resolve_ffmpeg_encoder
+from worker.highlight.patterns import cut_review_clip, reset_encoder_cache, resolve_ffmpeg_encoder
 from worker.highlight.pose import PoseDetector, default_pose_batch_size, export_pose_tensorrt
 from worker.highlight.shuttle import (
     ShuttlePoint,
@@ -216,6 +218,49 @@ class TrackNetV3Tests(unittest.TestCase):
         self.assertGreaterEqual(cleaned["summary"]["excluded_static_points"], 5)
         self.assertEqual(len(cleaned["rallies"]), 1)
         self.assertGreaterEqual(cleaned["rallies"][0]["start_s"], 19.5)
+
+    def test_count_net_crossings_suppresses_high_fps_jitter_and_single_frame_spikes(self):
+        court_poly = [[600.0, 340.0], [1320.0, 340.0], [1460.0, 920.0], [460.0, 920.0]]
+        net = [[540.0, 620.0], [1380.0, 620.0]]
+
+        # 60 fps trajectory with 3 real cross-net shots (~0.55s each), polluted by:
+        # 1) rapid 60fps jitter around the net line (±10px)
+        # 2) isolated 1-frame detection spikes jumping 350px and returning immediately
+        pts: list[ShuttlePoint] = []
+        frame = 0
+        # Leg 1: near -> far (t=0.0..0.50s, y: 820 -> 360)
+        for i in range(30):
+            t_s = frame / 60.0
+            y = 820.0 - (460.0 * i / 29.0)
+            if i in (5, 12, 22):
+                # 1-frame TrackNetV3 spike far away and immediately back
+                y = 140.0 if y > 500 else 860.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+        # 12 frames of micro-jitter hugging the net line (610 <-> 630 at 60fps)
+        for i in range(12):
+            t_s = frame / 60.0
+            y = 610.0 if (i % 2 == 0) else 630.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.85, "observed"))
+            frame += 1
+        # Leg 2: far -> near (t=0.70..1.25s, y: 360 -> 840)
+        for i in range(34):
+            t_s = frame / 60.0
+            y = 360.0 + (480.0 * i / 33.0)
+            if i in (8, 20):
+                y = 180.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+        # Leg 3: near -> far (t=1.27..1.85s, y: 840 -> 340)
+        for i in range(35):
+            t_s = frame / 60.0
+            y = 840.0 - (500.0 * i / 34.0)
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+
+        crossings = count_net_crossings(pts, net, width=1920, height=1080, court_polygon=court_poly)
+        self.assertGreaterEqual(crossings, 2)
+        self.assertLessEqual(crossings, 4)
 
 
 class AudioAnalysisTests(unittest.TestCase):
@@ -720,16 +765,18 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         self.assertAlmostEqual(u_shuttle.end_s, 91.2, places=2)
 
     def test_nvenc_fallback_when_bundled_ffmpeg_lacks_nvenc_and_runtime_retry(self):
-        _ffmpeg_supports_encoder.cache_clear()
+        reset_encoder_cache()
         with patch("worker.highlight.patterns.shutil.which", return_value=None), patch(
             "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
         ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=False):
-            binary, args, active = _resolve_ffmpeg_encoder("h264_nvenc")
+            binary, args, active = resolve_ffmpeg_encoder("h264_nvenc")
         self.assertEqual(binary, "/bundled/ffmpeg")
         self.assertEqual(active, "libx264")
         self.assertIn("libx264", args)
 
-        # Runtime NVENC failure retries cleanly with libx264 instead of crashing.
+        # Runtime NVENC failure retries cleanly with libx264 instead of crashing,
+        # and subsequent clips go straight to libx264 without repeating the failure.
+        reset_encoder_cache()
         calls = []
 
         def fake_run(cmd, check=True):
@@ -737,13 +784,30 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
             if "h264_nvenc" in cmd:
                 raise subprocess.CalledProcessError(8, cmd)
 
-        with patch("worker.highlight.patterns._resolve_ffmpeg_encoder", return_value=("/usr/bin/ffmpeg", ["-c:v", "h264_nvenc"], "h264_nvenc")), patch(
+        with patch("worker.highlight.patterns.shutil.which", return_value="/usr/bin/ffmpeg"), patch(
             "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
-        ), patch("worker.highlight.patterns.subprocess.run", side_effect=fake_run):
-            _cut_review_clip(Path("in.mp4"), 1.0, 5.0, Path("out.mp4"), video_encoder="h264_nvenc")
-        self.assertEqual(len(calls), 2)
+        ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=True), patch(
+            "worker.highlight.patterns.subprocess.run", side_effect=fake_run
+        ):
+            cut_review_clip(Path("in.mp4"), 1.0, 5.0, Path("out1.mp4"), video_encoder="h264_nvenc")
+            cut_review_clip(Path("in.mp4"), 6.0, 10.0, Path("out2.mp4"), video_encoder="h264_nvenc")
+        self.assertEqual(len(calls), 3)
         self.assertIn("h264_nvenc", calls[0])
         self.assertIn("libx264", calls[1])
+        self.assertIn("libx264", calls[2])
+
+    def test_nvenc_fallback_warning_emits_once_across_multiple_clips(self):
+        reset_encoder_cache()
+        stderr_buf = io.StringIO()
+        with patch("worker.highlight.patterns.shutil.which", return_value=None), patch(
+            "worker.highlight.patterns.imageio_ffmpeg.get_ffmpeg_exe", return_value="/bundled/ffmpeg"
+        ), patch("worker.highlight.patterns._ffmpeg_supports_encoder", return_value=False), patch(
+            "worker.highlight.patterns.subprocess.run"
+        ), redirect_stderr(stderr_buf):
+            for idx in range(3):
+                cut_review_clip(Path("in.mp4"), float(idx), float(idx + 5), Path(f"out_{idx}.mp4"), video_encoder="h264_nvenc")
+        warnings = [line for line in stderr_buf.getvalue().splitlines() if "falling back to libx264" in line]
+        self.assertEqual(len(warnings), 1)
 
 
 if __name__ == "__main__":

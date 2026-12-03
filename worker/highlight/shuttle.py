@@ -534,6 +534,34 @@ def _default_net_segment(
     return [[0.0, height * 0.5], [float(width), height * 0.5]]
 
 
+def _reject_single_frame_spikes(
+    points: list[ShuttlePoint],
+    *,
+    frame_diag: float,
+    max_step_s: float = 0.10,
+) -> list[ShuttlePoint]:
+    """Drop isolated 1-frame TrackNetV3 teleports that jump far away and snap right back."""
+    if len(points) < 3:
+        return list(points)
+    min_jump_px = max(24.0, frame_diag * 0.03)
+    kept: list[ShuttlePoint] = [points[0]]
+    for idx in range(1, len(points) - 1):
+        prev_pt = kept[-1]
+        curr_pt = points[idx]
+        next_pt = points[idx + 1]
+        dt1 = curr_pt.time_s - prev_pt.time_s
+        dt2 = next_pt.time_s - curr_pt.time_s
+        if 0.0 < dt1 <= max_step_s and 0.0 < dt2 <= max_step_s:
+            d1 = math.hypot(curr_pt.x - prev_pt.x, curr_pt.y - prev_pt.y)
+            d2 = math.hypot(next_pt.x - curr_pt.x, next_pt.y - curr_pt.y)
+            d_span = math.hypot(next_pt.x - prev_pt.x, next_pt.y - prev_pt.y)
+            if min(d1, d2) >= min_jump_px and d_span <= 0.35 * min(d1, d2):
+                continue
+        kept.append(curr_pt)
+    kept.append(points[-1])
+    return kept
+
+
 def _count_longitudinal_exchanges(
     active: list[ShuttlePoint],
     net_segment: list[list[float]],
@@ -541,6 +569,7 @@ def _count_longitudinal_exchanges(
     court_polygon: list[list[float]] | None,
     height: int,
     max_gap_s: float = 0.75,
+    min_exchange_gap_s: float = 0.25,
 ) -> int:
     """Count sustained longitudinal depth reversals along the court axis.
 
@@ -570,6 +599,7 @@ def _count_longitudinal_exchanges(
     extreme = active[0].x * nx + active[0].y * ny
     anchor = extreme
     prev_t = active[0].time_s
+    last_exchange_t = -math.inf
     for pt in active[1:]:
         s = pt.x * nx + pt.y * ny
         if (pt.time_s - prev_t) > max_gap_s:
@@ -589,14 +619,18 @@ def _count_longitudinal_exchanges(
             if s > extreme:
                 extreme = s
             elif extreme - s >= min_travel_px:
-                exchanges += 1
+                if (pt.time_s - last_exchange_t) >= min_exchange_gap_s:
+                    exchanges += 1
+                    last_exchange_t = pt.time_s
                 direction = -1
                 extreme = s
         else:
             if s < extreme:
                 extreme = s
             elif s - extreme >= min_travel_px:
-                exchanges += 1
+                if (pt.time_s - last_exchange_t) >= min_exchange_gap_s:
+                    exchanges += 1
+                    last_exchange_t = pt.time_s
                 direction = 1
                 extreme = s
     return exchanges
@@ -610,6 +644,7 @@ def count_net_crossings(
     height: int = 1080,
     court_polygon: list[list[float]] | None = None,
     max_gap_s: float = 0.55,
+    min_crossing_gap_s: float = 0.25,
 ) -> int:
     """Count direct in-court shuttle exchanges via floor net line AND airborne longitudinal reversals."""
     frame_diag = math.hypot(max(width, 1), max(height, 1))
@@ -618,7 +653,10 @@ def count_net_crossings(
         key=lambda p: p.frame_index,
     )
     in_court, _ = filter_points_to_court_volume(observed, court_polygon)
-    active = _filter_static_shuttle_points(in_court, frame_diag=frame_diag)
+    active = _reject_single_frame_spikes(
+        _filter_static_shuttle_points(in_court, frame_diag=frame_diag),
+        frame_diag=frame_diag,
+    )
     if len(active) < 2:
         return 0
     seg = net_segment if (net_segment and len(net_segment) == 2) else _default_net_segment(court_polygon, width, height)
@@ -627,17 +665,24 @@ def count_net_crossings(
     seg_len = math.hypot(dx, dy)
     if seg_len <= 1e-6:
         return 0
-    margin_px = max(4.0, frame_diag * 0.004)
+    margin_px = max(12.0, frame_diag * 0.009)
     floor_crossings = 0
     prev_side = 0
     prev_t = -math.inf
+    last_crossing_t = -math.inf
     for pt in active:
         signed_dist = ((pt.x - ax) * dy - (pt.y - ay) * dx) / seg_len
         if abs(signed_dist) < margin_px:
             continue
         side = 1 if signed_dist > 0 else -1
-        if prev_side != 0 and side != prev_side and (pt.time_s - prev_t) <= max_gap_s:
+        if (
+            prev_side != 0
+            and side != prev_side
+            and (pt.time_s - prev_t) <= max_gap_s
+            and (pt.time_s - last_crossing_t) >= min_crossing_gap_s
+        ):
             floor_crossings += 1
+            last_crossing_t = pt.time_s
         prev_side = side
         prev_t = pt.time_s
     airborne_exchanges = _count_longitudinal_exchanges(
@@ -645,6 +690,7 @@ def count_net_crossings(
         seg,
         court_polygon=court_polygon,
         height=height,
+        min_exchange_gap_s=min_crossing_gap_s,
     )
     return max(floor_crossings, airborne_exchanges)
 
