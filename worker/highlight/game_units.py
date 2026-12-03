@@ -169,17 +169,127 @@ def scoring_units(events: list[SportEvent], sport: str, duration_s: float, court
     return units
 
 
+def _sample_energy(sample: dict) -> float:
+    value = sample.get("energy")
+    if value is None:
+        return 0.0
+    val = float(value)
+    return val if math.isfinite(val) else 0.0
+
+
+def _pose_active_threshold(activity_samples: list[dict] | None) -> float:
+    if not activity_samples:
+        return 0.0
+    energies = sorted(_sample_energy(s) for s in activity_samples if _sample_energy(s) > 0.0)
+    if not energies:
+        return 0.0
+    idx = min(len(energies) - 1, int(len(energies) * 0.35))
+    return max(0.05, energies[idx])
+
+
+def _pose_active_ratio(
+    activity_samples: list[dict] | None,
+    start_s: float,
+    end_s: float,
+    threshold: float,
+) -> float | None:
+    if not activity_samples or end_s <= start_s or threshold <= 0.0:
+        return None
+    inside = [s for s in activity_samples if start_s <= float(s.get("time_s", -1.0)) <= end_s]
+    if not inside:
+        return None
+    active = sum(1 for s in inside if _sample_energy(s) >= threshold)
+    return active / len(inside)
+
+
+def _trim_interval_to_pose_activity(
+    start_s: float,
+    end_s: float,
+    activity_samples: list[dict] | None,
+    threshold: float,
+    *,
+    anchor_s: float | None = None,
+    max_internal_lull_s: float = 3.0,
+) -> tuple[float, float]:
+    """Return the active play span inside [start_s, end_s] around anchor_s (unpadded)."""
+    if not activity_samples or threshold <= 0.0 or end_s <= start_s:
+        return start_s, end_s
+    inside = [s for s in activity_samples if start_s <= float(s.get("time_s", -1.0)) <= end_s]
+    active_times = [float(s["time_s"]) for s in inside if _sample_energy(s) >= threshold]
+    if not active_times:
+        return start_s, end_s
+
+    # Split active pose samples across long internal dead-time pauses (>= max_internal_lull_s)
+    # so two separate rallies separated by walking/high-fives are not merged into one clip.
+    segments: list[tuple[float, float]] = []
+    seg_start = active_times[0]
+    seg_end = active_times[0]
+    for t in active_times[1:]:
+        if (t - seg_end) > max_internal_lull_s:
+            segments.append((seg_start, seg_end))
+            seg_start = t
+        seg_end = t
+    segments.append((seg_start, seg_end))
+
+    chosen = segments[0]
+    if anchor_s is not None:
+        # Prefer the active pose segment containing or closest to the motion peak anchor.
+        chosen = min(
+            segments,
+            key=lambda seg: (0.0 if seg[0] <= anchor_s <= seg[1] else min(abs(seg[0] - anchor_s), abs(seg[1] - anchor_s))),
+        )
+    else:
+        chosen = max(segments, key=lambda seg: seg[1] - seg[0])
+
+    trimmed_start = max(start_s, chosen[0])
+    trimmed_end = min(end_s, chosen[1])
+    if trimmed_end <= trimmed_start:
+        return start_s, end_s
+    return trimmed_start, trimmed_end
+
+
+def _merge_overlapping_units(units: list[GameUnit], *, overlap_ratio_threshold: float = 0.50) -> list[GameUnit]:
+    """Collapse duplicate or heavily overlapping candidate units into single unique intervals."""
+    if len(units) < 2:
+        return list(units)
+    ordered = sorted(units, key=lambda u: (u.play_start_s, u.play_end_s))
+    merged: list[GameUnit] = [ordered[0]]
+    for cand in ordered[1:]:
+        prev = merged[-1]
+        overlap = min(prev.play_end_s, cand.play_end_s) - max(prev.play_start_s, cand.play_start_s)
+        min_len = min(prev.play_end_s - prev.play_start_s, cand.play_end_s - cand.play_start_s)
+        if min_len > 0 and (overlap / min_len) >= overlap_ratio_threshold:
+            prev_seed = float(prev.features.get("motion_seed_score", 0.0))
+            cand_seed = float(cand.features.get("motion_seed_score", 0.0))
+            winner, loser = (prev, cand) if prev_seed >= cand_seed else (cand, prev)
+            seen_keys = {(round(e.time_s, 3), e.kind) for e in winner.events}
+            combined_events = list(winner.events)
+            for ev in loser.events:
+                key = (round(ev.time_s, 3), ev.kind)
+                if key not in seen_keys:
+                    combined_events.append(ev)
+                    seen_keys.add(key)
+            winner.events = sorted(combined_events, key=lambda e: e.time_s)
+            winner.features["motion_seed_score"] = max(prev_seed, cand_seed)
+            merged[-1] = winner
+        else:
+            merged.append(cand)
+    return merged
+
+
 def refine_motion_units_with_shuttle(
     units: list[GameUnit],
     shuttle_analysis: dict | None,
     duration_s: float,
     *,
     court_id: str = "main",
+    activity_samples: list[dict] | None = None,
     pre_s: float = 1.0,
     post_s: float = 1.2,
-    max_clip_s: float = 30.0,
+    max_clip_s: float = 24.0,
+    max_expand_without_pose_s: float = 3.5,
 ) -> list[GameUnit]:
-    """Refine motion-seed bounds using TrackNetV3 shuttle rallies and add missed shuttle rallies.
+    """Refine motion-seed bounds using TrackNetV3 shuttle rallies, pose-activity trimming, and dedup.
 
     Boundary verification remains strictly False (`boundary_status="estimated"`);
     TrackNetV3 observations never claim official serve/ground-contact verification.
@@ -187,10 +297,13 @@ def refine_motion_units_with_shuttle(
     if not shuttle_analysis or not shuttle_analysis.get("rallies"):
         return list(units)
     rallies = sorted(shuttle_analysis["rallies"], key=lambda r: float(r["start_s"]))
+    pose_thresh = _pose_active_threshold(activity_samples)
     refined: list[GameUnit] = []
     used_rally_indices: set[int] = set()
 
     for unit in units:
+        peaks = [e.time_s for e in unit.events if e.kind == "motion_peak"]
+        anchor_s = peaks[0] if peaks else 0.5 * (unit.play_start_s + unit.play_end_s)
         overlapping = [
             (idx, r)
             for idx, r in enumerate(rallies)
@@ -199,17 +312,39 @@ def refine_motion_units_with_shuttle(
         if not overlapping:
             refined.append(unit)
             continue
-        for idx, _ in overlapping:
-            used_rally_indices.add(idx)
-        r_start = min(float(r["start_s"]) for _, r in overlapping)
-        r_end = max(float(r["end_s"]) for _, r in overlapping)
-        if (r_end - r_start) <= max_clip_s:
-            new_play_start = max(0.0, r_start)
-            new_play_end = min(duration_s, r_end) if duration_s > 0 else r_end
-            unit.play_start_s = new_play_start
-            unit.play_end_s = new_play_end
-            unit.start_s = max(0.0, new_play_start - pre_s)
-            unit.end_s = min(duration_s, new_play_end + post_s) if duration_s > 0 else new_play_end + post_s
+
+        # Choose the single best overlapping rally (preferring the one containing anchor_s,
+        # otherwise maximum overlap) instead of blindly spanning across separate rallies.
+        best_idx, best_rally = max(
+            overlapping,
+            key=lambda item: (
+                1 if float(item[1]["start_s"]) <= anchor_s <= float(item[1]["end_s"]) else 0,
+                min(unit.play_end_s, float(item[1]["end_s"])) - max(unit.play_start_s, float(item[1]["start_s"])),
+            ),
+        )
+        used_rally_indices.add(best_idx)
+        r_start = max(0.0, float(best_rally["start_s"]))
+        r_end = min(duration_s, float(best_rally["end_s"])) if duration_s > 0 else float(best_rally["end_s"])
+
+        # Intersect/trim shuttle bounds with in-court pose activity so leading/trailing wait & high-fives are dropped.
+        if activity_samples and pose_thresh > 0.0:
+            r_start, r_end = _trim_interval_to_pose_activity(
+                r_start,
+                r_end,
+                activity_samples,
+                pose_thresh,
+                anchor_s=anchor_s,
+            )
+        else:
+            # Without pose activity samples, cap blind outward expansion around the motion unit.
+            r_start = max(r_start, unit.play_start_s - max_expand_without_pose_s)
+            r_end = min(r_end, unit.play_end_s + max_expand_without_pose_s)
+
+        if 1.0 <= (r_end - r_start) <= max_clip_s:
+            unit.play_start_s = r_start
+            unit.play_end_s = r_end
+            unit.start_s = max(0.0, r_start - pre_s)
+            unit.end_s = min(duration_s, r_end + post_s) if duration_s > 0 else r_end + post_s
             unit.start_reason = "shuttle_rally_refined"
             unit.end_reason = "shuttle_rally_refined"
             unit.start_verified = False
@@ -225,6 +360,13 @@ def refine_motion_units_with_shuttle(
             continue
         r_start = max(0.0, float(rally["start_s"]))
         r_end = min(duration_s, float(rally["end_s"])) if duration_s > 0 else float(rally["end_s"])
+        if activity_samples and pose_thresh > 0.0:
+            r_start, r_end = _trim_interval_to_pose_activity(
+                r_start, r_end, activity_samples, pose_thresh
+            )
+            ratio = _pose_active_ratio(activity_samples, r_start, r_end, pose_thresh)
+            if ratio is not None and ratio < 0.25:
+                continue
         if r_end <= r_start or (r_end - r_start) > max_clip_s:
             continue
         refined.append(
@@ -248,6 +390,9 @@ def refine_motion_units_with_shuttle(
             )
         )
 
+    # Collapse duplicates (e.g. two motion seeds snapped to the same TrackNetV3 rally).
+    refined = _merge_overlapping_units(refined, overlap_ratio_threshold=0.50)
+
     # Keep padded clip intervals disjoint so clips/reels never duplicate frames.
     refined.sort(key=lambda u: (u.play_start_s, u.play_end_s))
     for prev_u, next_u in zip(refined, refined[1:]):
@@ -264,6 +409,7 @@ def score_units(
     *,
     shuttle_analysis: dict | None = None,
     audio_analysis: dict | None = None,
+    activity_samples: list[dict] | None = None,
 ) -> list[GameUnit]:
     """Compute multi-signal interest scores for all candidate units without trimming to budget."""
     shuttle_fn = None
@@ -274,10 +420,13 @@ def score_units(
     if audio_analysis and audio_analysis.get("has_audio"):
         from worker.highlight.audio import audio_features_for_interval
         audio_fn = audio_features_for_interval
+    pose_thresh = _pose_active_threshold(activity_samples)
 
     for unit in units:
         inside = [a for a in actions if unit.play_start_s <= a.time_s <= unit.play_end_s]
         duration = unit.play_end_s - unit.play_start_s
+        pose_ratio = _pose_active_ratio(activity_samples, unit.play_start_s, unit.play_end_s, pose_thresh)
+        effective_duration = duration * pose_ratio if pose_ratio is not None else duration
         unit.features.update(
             action_match_count=len(inside),
             action_types=sorted({a.pattern for a in inside}),
@@ -285,9 +434,11 @@ def score_units(
             play_duration_s=duration,
             peak_action_score=max((a.ranking_score for a in inside), default=0),
         )
+        if pose_ratio is not None:
+            unit.features["pose_active_ratio"] = round(float(pose_ratio), 4)
         # Duration/activity are interest signals, not boundary or point confidence.
         base_score = (
-            0.35 * -math.expm1(-duration / 20)
+            0.35 * -math.expm1(-effective_duration / 20)
             + 0.4 * -math.expm1(-len(inside) / 8)
             + 0.25 * min(unit.features["peak_action_score"], 1)
         )
@@ -297,14 +448,18 @@ def score_units(
             base_score = 0.55 * unit.features["motion_seed_score"] + 0.45 * base_score
 
         total_score = base_score
+        # Dampen auxiliary bonuses on clips dominated by dead time / walking between rallies.
+        dead_time_damper = (0.35 + 0.65 * pose_ratio) if pose_ratio is not None else 1.0
         if shuttle_fn is not None:
             s_feats = shuttle_fn(shuttle_analysis, unit.play_start_s, unit.play_end_s)
             unit.features.update(s_feats)
-            total_score += 0.35 * s_feats["shuttle_score"]
+            total_score += 0.35 * s_feats["shuttle_score"] * dead_time_damper
         if audio_fn is not None:
             a_feats = audio_fn(audio_analysis, unit.play_start_s, unit.play_end_s)
             unit.features.update(a_feats)
-            total_score += 0.25 * a_feats["audio_score"]
+            total_score += 0.20 * a_feats["audio_score"] * dead_time_damper
+        if pose_ratio is not None and (shuttle_fn is not None or audio_fn is not None):
+            total_score *= 0.45 + 0.55 * pose_ratio
         if shuttle_fn is not None or audio_fn is not None:
             unit.features["pose_ranking_score"] = round(float(base_score), 6)
         unit.ranking_score = total_score

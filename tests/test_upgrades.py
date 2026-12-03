@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -16,8 +18,10 @@ from worker.dispatch import WorkerJobSpec
 from worker.highlight.audio import analyze_audio_waveform, audio_features_for_interval
 from worker.highlight.extract_pose import _iter_batches
 from worker.highlight.game_units import GameUnit, SportEvent, refine_motion_units_with_shuttle, score_units, select_units
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.model_evidence import validate_stream
 from worker.highlight.objects import YoloEObjects, require_yoloe_weights
+from worker.highlight.patterns import ClipExporter
 from worker.highlight.pose import PoseDetector, default_pose_batch_size, export_pose_tensorrt
 from worker.highlight.shuttle import (
     ShuttlePoint,
@@ -26,8 +30,11 @@ from worker.highlight.shuttle import (
     detect_shuttle_hits,
     detect_shuttle_rallies,
     extract_heatmap_peak,
+    filter_points_to_court_volume,
     infer_tracknet_dims,
     interpolate_short_gaps,
+    point_in_court_airborne_volume,
+    reanalyze_shuttle_analysis,
     shuttle_features_for_interval,
     to_model_evidence_stream,
 )
@@ -168,6 +175,93 @@ class TrackNetV3Tests(unittest.TestCase):
             meta = {"video": str(video), "width": 1920, "height": 1080, "fps": 30.0, "frames": 600}
             validate_stream(stream, meta)
 
+    def test_court_airborne_volume_global_static_suppression_and_high_altitude_crossings(self):
+        # Main court polygon in center of 1920x1080 frame (left/right side courts sit at x < 450 or x > 1470).
+        court_poly = [[600.0, 340.0], [1320.0, 340.0], [1460.0, 920.0], [460.0, 920.0]]
+        net = [[540.0, 620.0], [1380.0, 620.0]]
+
+        # High clear rising near ceiling (y=40) above main court MUST be kept; side court at x=120 MUST be excluded.
+        self.assertTrue(point_in_court_airborne_volume(960.0, 40.0, court_poly))
+        self.assertFalse(point_in_court_airborne_volume(120.0, 450.0, court_poly))
+        self.assertFalse(point_in_court_airborne_volume(1800.0, 450.0, court_poly))
+
+        pts: list[ShuttlePoint] = []
+        # Intermittent static spare floor shuttle at (920, 880) every 3.0s across 15s (evaded old 1s window!)
+        for k, t_s in enumerate((1.0, 4.0, 7.0, 10.0, 13.0)):
+            pts.append(ShuttlePoint(k * 90, t_s, 920.0, 880.0, 1, 0.85, "observed"))
+        # Side-court active rally at x=150 (must be excluded completely by court volume!)
+        for k in range(10):
+            pts.append(ShuttlePoint(100 + k, 2.0 + k * 0.15, 150.0, 300.0 + (k % 2) * 350.0, 1, 0.9, "observed"))
+        # Main-court high-altitude exchange staying ABOVE 2D floor net y=620 (y oscillates 120 <-> 480)
+        high_coords = [
+            (20.0, 960, 480), (20.15, 960, 300), (20.30, 960, 120),
+            (20.45, 960, 310), (20.60, 960, 500),
+            (20.75, 960, 310), (20.90, 960, 110),
+            (21.05, 960, 320), (21.25, 960, 490),
+        ]
+        for idx, (t_s, x, y) in enumerate(high_coords, start=600):
+            pts.append(ShuttlePoint(idx, t_s, float(x), float(y), 1, 0.93, "observed"))
+
+        in_court, excluded = filter_points_to_court_volume(pts, court_poly)
+        self.assertEqual(excluded, 10)  # all 10 side-court points filtered out
+        crossings = count_net_crossings(in_court, net, width=1920, height=1080, court_polygon=court_poly)
+        self.assertGreaterEqual(crossings, 2)  # airborne longitudinal reversals caught despite y < 620
+
+        # Reanalyzing a polluted cached shuttle dict cleans out side-court hits & static floor shuttles.
+        cached = {
+            "width": 1920, "height": 1080, "fps": 30.0, "frames": 900, "duration_s": 30.0,
+            "points": [p.__dict__ for p in pts],
+            "hits": [], "rallies": [], "summary": {},
+        }
+        cleaned = reanalyze_shuttle_analysis(cached, court_polygon=court_poly, net_segment=net)
+        self.assertEqual(cleaned["summary"]["excluded_outside_court_points"], 10)
+        self.assertGreaterEqual(cleaned["summary"]["excluded_static_points"], 5)
+        self.assertEqual(len(cleaned["rallies"]), 1)
+        self.assertGreaterEqual(cleaned["rallies"][0]["start_s"], 19.5)
+
+    def test_count_net_crossings_suppresses_high_fps_jitter_and_single_frame_spikes(self):
+        court_poly = [[600.0, 340.0], [1320.0, 340.0], [1460.0, 920.0], [460.0, 920.0]]
+        net = [[540.0, 620.0], [1380.0, 620.0]]
+
+        # 60 fps trajectory with 3 real cross-net shots (~0.55s each), polluted by:
+        # 1) rapid 60fps jitter around the net line (±10px)
+        # 2) isolated 1-frame detection spikes jumping 350px and returning immediately
+        pts: list[ShuttlePoint] = []
+        frame = 0
+        # Leg 1: near -> far (t=0.0..0.50s, y: 820 -> 360)
+        for i in range(30):
+            t_s = frame / 60.0
+            y = 820.0 - (460.0 * i / 29.0)
+            if i in (5, 12, 22):
+                # 1-frame TrackNetV3 spike far away and immediately back
+                y = 140.0 if y > 500 else 860.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+        # 12 frames of micro-jitter hugging the net line (610 <-> 630 at 60fps)
+        for i in range(12):
+            t_s = frame / 60.0
+            y = 610.0 if (i % 2 == 0) else 630.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.85, "observed"))
+            frame += 1
+        # Leg 2: far -> near (t=0.70..1.25s, y: 360 -> 840)
+        for i in range(34):
+            t_s = frame / 60.0
+            y = 360.0 + (480.0 * i / 33.0)
+            if i in (8, 20):
+                y = 180.0
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+        # Leg 3: near -> far (t=1.27..1.85s, y: 840 -> 340)
+        for i in range(35):
+            t_s = frame / 60.0
+            y = 840.0 - (500.0 * i / 34.0)
+            pts.append(ShuttlePoint(frame, t_s, 960.0, y, 1, 0.9, "observed"))
+            frame += 1
+
+        crossings = count_net_crossings(pts, net, width=1920, height=1080, court_polygon=court_poly)
+        self.assertGreaterEqual(crossings, 2)
+        self.assertLessEqual(crossings, 4)
+
 
 class AudioAnalysisTests(unittest.TestCase):
     def test_detects_hit_transients_rally_burst_and_post_rally_cheer(self):
@@ -221,6 +315,39 @@ class AudioAnalysisTests(unittest.TestCase):
         self.assertEqual(silent["summary"]["hit_count"], 0)
         self.assertEqual(silent["summary"]["cheer_count"], 0)
 
+    def test_audio_adaptive_smash_gate_and_strict_post_rally_cheer_attribution(self):
+        # 10 hits with varying intensities (z from 8..20): adaptive p85 gate must NOT label >30% as smash.
+        sr = 16000
+        n = sr * 16
+        rng = np.random.default_rng(7)
+        wave = rng.normal(0.0, 0.004, size=n).astype(np.float32)
+        amps = [0.18, 0.20, 0.21, 0.19, 0.22, 0.20, 0.23, 0.21, 0.55, 0.75]
+        for idx, amp in enumerate(amps):
+            start = int((1.0 + idx * 1.2) * sr)
+            blen = int(0.03 * sr)
+            t = np.arange(blen, dtype=np.float32) / sr
+            wave[start : start + blen] += amp * np.exp(-t / 0.008) * np.sin(2 * np.pi * 3200.0 * t)
+        analysis = analyze_audio_waveform(wave, sample_rate=sr)
+        hit_cnt = analysis["summary"]["hit_count"]
+        smash_cnt = analysis["summary"]["smash_audio_count"]
+        self.assertGreaterEqual(hit_cnt, 8)
+        self.assertLessEqual(smash_cnt, max(2, math.ceil(hit_cnt * 0.25)))
+
+        # A cheer happening during opening high-five (t=12s) of a 30s clip [10, 40] must NOT count as post-rally cheer!
+        synthetic_audio = {
+            "has_audio": True,
+            "hits": [{"time_s": 18.0, "strength_z": 9.0, "high_band_energy": 0.4, "is_smash_audio": False}],
+            "rally_bursts": [],
+            "cheers": [
+                {"start_s": 11.0, "end_s": 13.5, "peak_s": 12.0, "peak_z": 16.4, "mean_z": 12.0},
+                {"start_s": 55.2, "end_s": 57.5, "peak_s": 56.0, "peak_z": 10.0, "mean_z": 8.0},
+            ],
+        }
+        opening_cheer_clip = audio_features_for_interval(synthetic_audio, 10.0, 40.0)
+        self.assertEqual(opening_cheer_clip["audio_post_cheer_z"], 0.0)
+        ending_cheer_clip = audio_features_for_interval(synthetic_audio, 45.0, 55.0)
+        self.assertAlmostEqual(ending_cheer_clip["audio_post_cheer_z"], 10.0, places=2)
+
 
 class YoloEAndBatchedPoseTests(unittest.TestCase):
     def test_yoloe_caches_prompt_embeddings_and_returns_detections(self):
@@ -234,7 +361,13 @@ class YoloEAndBatchedPoseTests(unittest.TestCase):
             fake_box_cls.__len__.return_value = 1
             fake_result = MagicMock(boxes=fake_box_cls, names={0: "badminton racket", 1: "shuttlecock"})
             fake_model = MagicMock()
-            fake_model.get_text_pe.return_value = "pe-tensor"
+            seen_cwds = []
+
+            def fake_text_pe(classes):
+                seen_cwds.append(Path.cwd().resolve())
+                return "pe-tensor"
+
+            fake_model.get_text_pe.side_effect = fake_text_pe
             fake_model.predict.return_value = [fake_result]
 
             with patch("worker.highlight.objects.resolve_device", return_value="mps"), patch(
@@ -249,9 +382,13 @@ class YoloEAndBatchedPoseTests(unittest.TestCase):
             self.assertEqual(det.calls, 3)
             self.assertEqual(out1[0].label, "shuttlecock")
             self.assertAlmostEqual(out1[0].conf, 0.88, places=2)
-            # Prompt embeddings cached across out1 and out2, recomputed only for out3.
+            # Prompt embeddings cached across out1 and out2, recomputed only for out3, inside models dir.
             self.assertEqual(fake_model.get_text_pe.call_count, 2)
             self.assertEqual(fake_model.set_classes.call_count, 2)
+            self.assertEqual(seen_cwds, [Path(td).resolve(), Path(td).resolve()])
+            # quantize=16 must NOT be passed to YOLOE.predict (caused 350 ms/call slowdown on RTX).
+            for call in fake_model.predict.call_args_list:
+                self.assertNotIn("quantize", call.kwargs)
             self.assertEqual(out2[0].label, "shuttlecock")
             self.assertEqual(len(out3), 1)
 
@@ -417,11 +554,21 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
             for p in (pose_pt, yoloe_pt, shuttle_pt):
                 p.write_bytes(b"weights")
 
+            # Default detail_backend is sam3 (empirically superior recall & latency vs YOLOE).
+            default_spec = WorkerJobSpec(
+                job_id="job-default",
+                court_config=VALID_COURT,
+                input_file=video,
+                output_tar=root / "default.tar",
+            )
+            self.assertEqual(default_spec.detail_backend, "sam3")
+
             spec = WorkerJobSpec(
                 job_id="job-upg-1",
                 court_config=VALID_COURT,
                 input_file=video,
                 output_tar=root / "result.tar",
+                detail_backend="yoloe",
                 shuttle_model=str(shuttle_pt),
                 enable_audio=True,
                 pose_batch_size=16,
@@ -505,6 +652,213 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0].play_start_s, 10.0)
         self.assertEqual(selected[0].boundary_status, "estimated")
+
+    def test_shuttle_refinement_dedups_and_trims_dead_time_and_ranks_crisp_rally_above_bloated_clip(self):
+        # Reproduce Windows report bugs:
+        # 1) Two motion units overlapping the same shuttle rally produced duplicates (395.91, 419.95) x2.
+        # 2) Bloated 30s clip with 80% dead-time outscored a crisp 15s full-speed rally.
+        samples = []
+        for i in range(700):
+            t = i * 0.5
+            # Crisp active rally at 100..115s, short rally at 208..213s surrounded by dead time (200..207, 214..230).
+            active = (100.0 <= t <= 115.0) or (208.0 <= t <= 213.0)
+            samples.append({"time_s": t, "energy": 0.9 if active else 0.01})
+
+        u_dup_a = GameUnit(
+            "badminton", "motion_candidate", 206.0, 211.0, 206.0, 211.0,
+            "motion_lull", "motion_lull", False, False, "main",
+            [SportEvent(209.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.80},
+        )
+        u_dup_b = GameUnit(
+            "badminton", "motion_candidate", 210.0, 215.0, 210.0, 215.0,
+            "motion_lull", "motion_lull", False, False, "main",
+            [SportEvent(211.0, "motion_peak", "main", data={"energy": 0.85})],
+            features={"motion_seed_score": 0.72},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [], "hits": [],
+            "rallies": [{
+                "start_s": 200.0, "end_s": 230.0, "start_frame": 6000, "end_frame": 6900,
+                "hit_count": 4, "smash_candidate_count": 1, "net_crossings": 2,
+                "observed_points": 30, "interpolated_points": 0, "peak_speed_px_s": 1000.0,
+                "path_length_px": 1800.0, "verified": False,
+            }],
+        }
+        refined = refine_motion_units_with_shuttle(
+            [u_dup_a, u_dup_b], shuttle, duration_s=350.0, activity_samples=samples
+        )
+        # Duplicates collapsed to 1 unit AND leading/trailing dead time (200..207, 214..230) trimmed!
+        self.assertEqual(len(refined), 1)
+        self.assertGreaterEqual(refined[0].play_start_s, 206.5)
+        self.assertLessEqual(refined[0].play_end_s, 215.0)
+
+        # Scoring test: crisp 15s full-speed rally must strictly outscore bloated 30s 80%-dead-time clip.
+        crisp = GameUnit(
+            "badminton", "motion_candidate", 100.0, 115.0, 100.0, 115.0,
+            "motion_lull", "motion_lull", False, False, "main", [],
+            features={"motion_seed_score": 0.78},
+        )
+        bloated = GameUnit(
+            "badminton", "motion_candidate", 200.0, 230.0, 200.0, 230.0,
+            "shuttle_rally_refined", "shuttle_rally_refined", False, False, "main", [],
+            features={"motion_seed_score": 0.85},
+        )
+        score_units([crisp, bloated], [], activity_samples=samples, shuttle_analysis=shuttle)
+        self.assertGreater(crisp.ranking_score, bloated.ranking_score)
+
+    def test_shuttle_refinement_applies_pre_post_padding_once_without_double_padding(self):
+        # Active play occurs on [20.0, 30.0] (motion-seeded) and [80.0, 90.0] (shuttle-only),
+        # inside wider raw TrackNetV3 rallies [15.0, 36.0] and [75.0, 96.0].
+        samples = [
+            {
+                "time_s": i * 0.5,
+                "energy": 0.9 if (20.0 <= i * 0.5 <= 30.0 or 80.0 <= i * 0.5 <= 90.0) else 0.01,
+            }
+            for i in range(240)
+        ]
+        seeded = GameUnit(
+            "badminton", "motion_candidate", 21.0, 29.0, 21.0, 29.0,
+            "motion_lull", "motion_lull", False, False, "main",
+            [SportEvent(25.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.80},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [], "hits": [],
+            "rallies": [
+                {
+                    "start_s": 15.0, "end_s": 36.0, "start_frame": 450, "end_frame": 1080,
+                    "hit_count": 4, "smash_candidate_count": 1, "net_crossings": 3,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 1000.0,
+                    "path_length_px": 1800.0, "verified": False,
+                },
+                {
+                    "start_s": 75.0, "end_s": 96.0, "start_frame": 2250, "end_frame": 2880,
+                    "hit_count": 4, "smash_candidate_count": 0, "net_crossings": 3,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 900.0,
+                    "path_length_px": 1600.0, "verified": False,
+                },
+            ],
+        }
+        refined = refine_motion_units_with_shuttle(
+            [seeded],
+            shuttle,
+            duration_s=120.0,
+            activity_samples=samples,
+            pre_s=1.0,
+            post_s=1.2,
+        )
+        self.assertEqual(len(refined), 2)
+        u_seeded, u_shuttle = refined[0], refined[1]
+
+        # play_start_s / play_end_s must capture pure active play; start_s / end_s pad once by pre_s / post_s.
+        self.assertAlmostEqual(u_seeded.play_start_s, 20.0, places=2)
+        self.assertAlmostEqual(u_seeded.play_end_s, 30.0, places=2)
+        self.assertAlmostEqual(u_seeded.start_s, 19.0, places=2)
+        self.assertAlmostEqual(u_seeded.end_s, 31.2, places=2)
+
+        self.assertAlmostEqual(u_shuttle.play_start_s, 80.0, places=2)
+        self.assertAlmostEqual(u_shuttle.play_end_s, 90.0, places=2)
+        self.assertAlmostEqual(u_shuttle.start_s, 79.0, places=2)
+        self.assertAlmostEqual(u_shuttle.end_s, 91.2, places=2)
+
+    def test_clip_exporter_falls_back_once_when_encoder_unavailable_and_on_runtime_error(self):
+        with self.assertRaises(ValueError):
+            ClipExporter("invalid_encoder")
+
+        # 1) Unavailable NVENC falls back to libx264, warns once across 3 clips, and probes once.
+        warn_buf = io.StringIO()
+        probe_calls: list[tuple[str, str]] = []
+        run_cmds: list[list[str]] = []
+
+        def fake_probe(binary: str, encoder: str) -> bool:
+            probe_calls.append((binary, encoder))
+            return False
+
+        def fake_ok_run(cmd: list[str], check: bool = True) -> None:
+            run_cmds.append(list(cmd))
+
+        exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg=None,
+            encoder_probe=fake_probe,
+            runner=fake_ok_run,
+            warn_stream=warn_buf,
+        )
+        for idx in range(3):
+            exporter.cut_clip(Path("in.mp4"), float(idx), float(idx + 5), Path(f"out_{idx}.mp4"))
+        self.assertEqual(len(probe_calls), 1)
+        self.assertEqual(len(run_cmds), 3)
+        self.assertTrue(all("libx264" in cmd and cmd[0] == "/bundled/ffmpeg" for cmd in run_cmds))
+        warnings = [line for line in warn_buf.getvalue().splitlines() if "falling back to libx264" in line]
+        self.assertEqual(len(warnings), 1)
+
+        # 2) Supported system NVENC fails at runtime -> retries clip 1 with libx264, warns once,
+        # and clip 2 goes straight to libx264 without repeating the failed NVENC invocation.
+        rt_warn = io.StringIO()
+        rt_cmds: list[list[str]] = []
+
+        def fake_failing_nvenc(cmd: list[str], check: bool = True) -> None:
+            rt_cmds.append(list(cmd))
+            if "h264_nvenc" in cmd:
+                raise subprocess.CalledProcessError(8, cmd)
+
+        rt_exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg="/usr/bin/ffmpeg",
+            encoder_probe=lambda binary, enc: binary == "/usr/bin/ffmpeg" and enc == "h264_nvenc",
+            runner=fake_failing_nvenc,
+            warn_stream=rt_warn,
+        )
+        rt_exporter.cut_clip(Path("in.mp4"), 1.0, 5.0, Path("out1.mp4"))
+        rt_exporter.cut_clip(Path("in.mp4"), 6.0, 10.0, Path("out2.mp4"))
+        self.assertEqual(len(rt_cmds), 3)
+        self.assertEqual(rt_cmds[0][0], "/usr/bin/ffmpeg")
+        self.assertIn("h264_nvenc", rt_cmds[0])
+        self.assertEqual(rt_cmds[1][0], "/bundled/ffmpeg")
+        self.assertIn("libx264", rt_cmds[1])
+        self.assertEqual(rt_cmds[2][0], "/bundled/ffmpeg")
+        self.assertIn("libx264", rt_cmds[2])
+        rt_warnings = [line for line in rt_warn.getvalue().splitlines() if "retrying clip with libx264" in line]
+        self.assertEqual(len(rt_warnings), 1)
+
+        # 3) Opposite case: when NVENC succeeds, no fallback and no warning are emitted.
+        ok_warn = io.StringIO()
+        ok_cmds: list[list[str]] = []
+        ok_exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg="/usr/bin/ffmpeg",
+            encoder_probe=lambda binary, enc: binary == "/usr/bin/ffmpeg" and enc == "h264_nvenc",
+            runner=lambda cmd, check=True: ok_cmds.append(list(cmd)),
+            warn_stream=ok_warn,
+        )
+        ok_exporter.cut_clip(Path("in.mp4"), 1.0, 5.0, Path("ok.mp4"))
+        self.assertEqual(len(ok_cmds), 1)
+        self.assertIn("h264_nvenc", ok_cmds[0])
+        self.assertEqual(ok_warn.getvalue(), "")
+
+    def test_write_json_atomic_replaces_cleanly_and_preserves_existing_file_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "nested" / "cache.json"
+            write_json_atomic(target, {"version": 1, "items": [1, 2]})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 1, "items": [1, 2]})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
+
+            # Idempotent overwrite converges cleanly to the new payload with no temp leftovers.
+            write_json_atomic(target, {"version": 2, "label": "배드민턴"}, ensure_ascii=False)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 2, "label": "배드민턴"})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
+
+            # Serialization failure (NaN rejected by allow_nan=False) preserves existing file and leaves no .tmp file.
+            with self.assertRaises(ValueError):
+                write_json_atomic(target, {"bad": float("nan")})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 2, "label": "배드민턴"})
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
 
 
 if __name__ == "__main__":

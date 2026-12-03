@@ -10,6 +10,15 @@ import shlex
 import time
 from typing import Any, Callable, Mapping, Protocol
 
+from worker.contracts import (
+    DEFAULT_DETAIL_BACKEND,
+    DEFAULT_SPORT,
+    DEFAULT_VIDEO_ENCODER,
+    VIDEO_ENCODERS,
+    WORKER_DETAIL_BACKENDS,
+    WORKER_SPORTS,
+    validate_vlm_pair,
+)
 from worker.packaging import validate_court_config
 from worker.par_io import redact_url, validate_par_url
 from worker.run_job import CommandRunner, WorkerConfig, run_job, sanitize_video_name
@@ -35,13 +44,13 @@ class WorkerJobSpec:
     output_tar: Path | None = None
     output_dir: Path | None = None
     video_name: str = "input.mp4"
-    sport: str = "badminton"
-    detail_backend: str = "yoloe"
+    sport: str = DEFAULT_SPORT
+    detail_backend: str = DEFAULT_DETAIL_BACKEND
     shuttle_model: str | None = None
     enable_audio: bool = True
     pose_batch_size: int = 0
     pose_tensorrt: bool = False
-    video_encoder: str = "libx264"
+    video_encoder: str = DEFAULT_VIDEO_ENCODER
     vlm_api_url: str | None = None
     vlm_model: str | None = None
     vlm_api_key: str | None = None
@@ -74,14 +83,13 @@ class WorkerJobSpec:
             validate_par_url(self.result_par_url, allow_http=self.allow_http)
         if self.youtube_url:
             validate_youtube_url(self.youtube_url)
-        if self.sport != "badminton":
+        if self.sport not in WORKER_SPORTS:
             raise ValueError(f"Unsupported sport for worker dispatch: {self.sport!r}")
-        if self.detail_backend not in {"yoloe", "sam3", "none"}:
+        if self.detail_backend not in WORKER_DETAIL_BACKENDS:
             raise ValueError(f"Unsupported detail_backend: {self.detail_backend!r}")
-        if self.video_encoder not in {"libx264", "h264_nvenc", "h264_videotoolbox"}:
+        if self.video_encoder not in VIDEO_ENCODERS:
             raise ValueError(f"Unsupported video_encoder: {self.video_encoder!r}")
-        if bool(self.vlm_api_url) != bool(self.vlm_model):
-            raise ValueError("Specify both vlm_api_url and vlm_model together")
+        validate_vlm_pair(self.vlm_api_url, self.vlm_model)
 
     def to_worker_env(self, *, target: str, device: str = "cuda:0") -> dict[str, str]:
         """Serialize the job into the exact env vars consumed by `python -m worker.run_job`."""

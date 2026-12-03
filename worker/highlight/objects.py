@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import os
 from pathlib import Path
+import threading
 import time
+from typing import Iterator
 
 import numpy as np
 from ultralytics import YOLO, YOLOE
@@ -12,6 +16,20 @@ from worker.highlight.sam import Detection
 from worker.highlight.video import resolve_device
 
 DEFAULT_YOLOE_MODEL = "yoloe-11s-seg.pt"
+_CHDIR_LOCK = threading.Lock()
+
+
+@contextmanager
+def _temp_working_dir(directory: Path) -> Iterator[None]:
+    """Run Ultralytics asset helpers inside `directory` so weights never pollute repo root."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with _CHDIR_LOCK:
+        previous = Path.cwd()
+        os.chdir(directory)
+        try:
+            yield
+        finally:
+            os.chdir(previous)
 
 
 def require_yoloe_weights(model: str | Path) -> None:
@@ -64,16 +82,17 @@ class YoloObjects:
 
 
 class YoloEObjects:
-    """Lightweight open-vocabulary detector via Ultralytics YOLOE on GPU.
+    """Opt-in experimental open-vocabulary detector via Ultralytics YOLOE on GPU.
 
-    Serves as the fast default replacement for SAM 3 box-only detection on
-    shortlisted keyframes. Caches text prompt embeddings across calls when
-    prompts are unchanged.
+    Note: RTX 4060 Ti evaluation on badminton crops showed 0% recall for tiny
+    shuttlecocks/rackets compared to SAM 3 (52/60 frames), so SAM 3 remains the
+    recommended badminton default. Prompt embedding assets (mobileclip_blt.ts)
+    are kept inside the checkpoint's parent directory rather than repo root.
     """
 
     def __init__(self, model: str | Path, device: str, imgsz: int = 640, conf: float = 0.25):
         require_yoloe_weights(model)
-        self.model_path = Path(model)
+        self.model_path = Path(model).resolve()
         self.device = resolve_device(device)
         self.model = YOLOE(str(self.model_path))
         self.imgsz = imgsz
@@ -88,18 +107,24 @@ class YoloEObjects:
             raise ValueError("YOLOE requires at least one non-empty text prompt")
         key = tuple(cleaned)
         if key != self._prompts:
-            embeddings = self.model.get_text_pe(cleaned)
-            self.model.set_classes(cleaned, embeddings)
+            # Keep MobileCLIP text encoder weights in models/ instead of polluting repo root.
+            with _temp_working_dir(self.model_path.parent):
+                embeddings = self.model.get_text_pe(cleaned)
+                self.model.set_classes(cleaned, embeddings)
             self._prompts = key
         return cleaned
 
     def detect(self, bgr: np.ndarray, prompts: list[str]) -> list[Detection]:
         cleaned = self._ensure_prompts(prompts)
         started = time.perf_counter()
-        predict_kwargs = {"imgsz": self.imgsz, "conf": self.conf, "device": self.device, "verbose": False}
-        if self.model_path.suffix.lower() != ".engine":
-            predict_kwargs["quantize"] = 16
-        result = self.model.predict(bgr, **predict_kwargs)[0]
+        # Omit `quantize=16` on YOLOE: Ultralytics re-quantization adds ~350 ms/call overhead.
+        result = self.model.predict(
+            bgr,
+            imgsz=self.imgsz,
+            conf=self.conf,
+            device=self.device,
+            verbose=False,
+        )[0]
         boxes = result.boxes
         found: list[Detection] = []
         if boxes is not None and len(boxes):

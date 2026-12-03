@@ -17,9 +17,11 @@ import os
 from pathlib import Path
 import time
 
+from worker.contracts import DEFAULT_VIDEO_ENCODER, VIDEO_ENCODERS, validate_vlm_pair
 from worker.highlight.activity import activity_events, court_activity
 from worker.highlight.audio import analyze_video_audio, load_audio_evidence
 from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.game_units import (
     SportEvent,
     badminton_units,
@@ -30,9 +32,9 @@ from worker.highlight.game_units import (
 )
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from worker.highlight.patterns import _cut_review_clip, _reel, load_evidence
+from worker.highlight.patterns import ClipExporter, _reel, load_evidence
 from worker.highlight.pose import file_identity, load_poses
-from worker.highlight.shuttle import load_shuttle_evidence
+from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
 
 
@@ -130,9 +132,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--vlm-weight", type=float, default=0.5, help="blend weight for VLM score in [0, 1] (default: 0.5)")
     parser.add_argument(
         "--video-encoder",
-        choices=["libx264", "h264_nvenc", "h264_videotoolbox"],
-        default="libx264",
-        help="FFmpeg H.264 encoder for review clips (default: libx264)",
+        choices=list(VIDEO_ENCODERS),
+        default=DEFAULT_VIDEO_ENCODER,
+        help=f"FFmpeg H.264 encoder for review clips (default: {DEFAULT_VIDEO_ENCODER})",
     )
     parser.add_argument("--no-clips", action="store_true")
     parser.add_argument("--reel", action="store_true")
@@ -155,8 +157,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--poses requires --court so other courts cannot contribute")
     if args.sam_evidence and (args.sport != "badminton" or args.poses is None):
         parser.error("--sam-evidence requires badminton and --poses")
-    if bool(args.vlm_api_url) != bool(args.vlm_model):
-        parser.error("Provide both --vlm-api-url and --vlm-model together to enable VLM reranking")
+    try:
+        validate_vlm_pair(args.vlm_api_url, args.vlm_model)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     vlm_config: VlmConfig | None = None
     if args.vlm_api_url and args.vlm_model:
@@ -201,6 +205,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.shuttle_evidence is not None:
         try:
             shuttle_analysis = load_shuttle_evidence(args.shuttle_evidence, args.video)
+            if court is not None:
+                shuttle_analysis = reanalyze_shuttle_analysis(
+                    shuttle_analysis,
+                    court_polygon=court.polygon,
+                    net_segment=court.net,
+                )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             parser.error(str(exc))
 
@@ -225,7 +235,13 @@ def main(argv: list[str] | None = None) -> None:
         units = expand_seeds(samples, events, duration, args.sport, args.court_id,
                              before_s=args.motion_before, after_s=args.motion_after)
         if shuttle_analysis is not None and args.sport == "badminton":
-            units = refine_motion_units_with_shuttle(units, shuttle_analysis, duration, court_id=args.court_id)
+            units = refine_motion_units_with_shuttle(
+                units,
+                shuttle_analysis,
+                duration,
+                court_id=args.court_id,
+                activity_samples=samples,
+            )
             diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", []))
         diagnostics.update(seed_threshold=threshold, seed_count=len(events), context_candidates=len(units))
         mode = "motion_seed_expansion"
@@ -264,7 +280,13 @@ def main(argv: list[str] | None = None) -> None:
         for action in actions:
             action.sam = sam_support(action, poses, details, court)
 
-    score_units(units, actions, shuttle_analysis=shuttle_analysis, audio_analysis=audio_analysis)
+    score_units(
+        units,
+        actions,
+        shuttle_analysis=shuttle_analysis,
+        audio_analysis=audio_analysis,
+        activity_samples=samples if args.motion_seeds else None,
+    )
 
     vlm_report = None
     candidates_for_selection = units
@@ -281,22 +303,21 @@ def main(argv: list[str] | None = None) -> None:
     timings["interest_ranking_s"] = time.perf_counter() - t0
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if audio_analysis is not None and args.audio_evidence is None:
-        audio_out = args.out_dir / f"{args.video.stem}_audio.json"
-        audio_out.write_text(json.dumps(audio_analysis, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        audio_out = write_json_atomic(args.out_dir / f"{args.video.stem}_audio.json", audio_analysis)
         audio_saved_name = audio_out.name
     vlm_saved_name = None
     if vlm_report is not None:
-        vlm_out = args.out_dir / "vlm_review.json"
-        vlm_out.write_text(json.dumps(vlm_report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        vlm_out = write_json_atomic(args.out_dir / "vlm_review.json", vlm_report, ensure_ascii=False)
         vlm_saved_name = vlm_out.name
 
     t0 = time.perf_counter()
     clips, windows = [], []
+    exporter = None if args.no_clips else ClipExporter(args.video_encoder)
     for i, unit in enumerate(selected, 1):
         window = {**asdict(unit), "boundary_status": unit.boundary_status}
-        if not args.no_clips:
+        if exporter is not None:
             clip = args.out_dir / f"{args.video.stem}_play{i}_{unit.unit_type}.mp4"
-            _cut_review_clip(args.video, unit.start_s, unit.end_s, clip, video_encoder=args.video_encoder)
+            exporter.cut_clip(args.video, unit.start_s, unit.end_s, clip)
             window["clip"] = clip.name
             clips.append(clip)
         windows.append(window)
@@ -347,8 +368,7 @@ def main(argv: list[str] | None = None) -> None:
             "Whole-unit selection never cuts a rally to fit a budget; verification is separate from ranking."
         ),
     }
-    json_path = args.out_dir / f"{args.video.stem}_plays.json"
-    json_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    json_path = write_json_atomic(args.out_dir / f"{args.video.stem}_plays.json", report)
     write_review(args.out_dir / "review.html", report)
     print(f"units    {len(selected)} selected / {len(units)} total ({sum(u.end_s - u.start_s for u in selected):.1f}s)")
     print(f"saved    {json_path}")

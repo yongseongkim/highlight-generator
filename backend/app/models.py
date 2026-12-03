@@ -5,7 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
+from pathlib import Path
+import sys
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from worker.contracts import DEFAULT_DETAIL_BACKEND, DEFAULT_SPORT  # noqa: E402
 
 
 class JobStatus(StrEnum):
@@ -37,8 +45,8 @@ class JobRecord:
     title: str
     source_type: str  # upload | youtube
     video_name: str
-    sport: str = "badminton"
-    detail_backend: str = "yoloe"
+    sport: str = DEFAULT_SPORT
+    detail_backend: str = DEFAULT_DETAIL_BACKEND
     requested_target: str = "auto"
     assigned_target: str | None = None
     assigned_worker_id: str | None = None

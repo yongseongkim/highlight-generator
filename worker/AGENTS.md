@@ -27,10 +27,10 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `shuttle.py` | Official TrackNetV3 UNet GPU tracking, direct vs interpolated separation, hit/net-crossing/rally analysis (`highlight-shuttle`) |
 | `audio.py` | FFmpeg PCM + NumPy STFT DSP hit transients, rally tempo bursts, post-rally cheer/applause scoring (`highlight-audio`) |
 | `vlm_rerank.py` | Stdlib OpenAI-compatible Vision API reranker (Gemini/OpenAI/local Qwen3-VL) for top-K candidates without boundary verification |
-| `pattern_signals.py`, `patterns.py` | Temporal action rules, cached detail support, optional refinement, H.264/NVENC/VideoToolbox clip export |
-| `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted YOLOE (default) / SAM 3 / YOLO keyframes, optional TrackNetV3 stage |
+| `pattern_signals.py`, `patterns.py`, `io_utils.py` | Temporal action rules, cached detail support, optional refinement, `ClipExporter` (H.264/NVENC/VideoToolbox), atomic JSON cache writes |
+| `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted SAM 3 (default) / YOLOE / YOLO keyframes, optional TrackNetV3 stage |
 | `detect.py`, `signals.py`, `candidates.py`, `shots.py` | Sport dispatch, original cues, inferred basket outcomes |
-| `sam.py`, `objects.py`, `viz.py` | Open-vocab YOLOE (`YoloEObjects`), opt-in SAM 3 (`Sam3`), closed-set YOLO (`YoloObjects`), visualization |
+| `sam.py`, `objects.py`, `viz.py` | SAM 3 (`Sam3`, default), opt-in YOLOE (`YoloEObjects`), closed-set YOLO (`YoloObjects`), visualization |
 | `fusion.py`, `fusion_signals.py`, `fusion_review.py` | Multi-rate overlays, evidence packets, validated agent reviews |
 | `discovery_signals.py`, `discovery_plan.py` | Dense CV/optional pose seeds and independent SAM request scheduling |
 | `discovery_sam.py`, `discovery_candidates.py`, `discovery.py` | Exact-input cache, bounded candidate union, discovery CLI (`../SPEC.md`) |
@@ -38,6 +38,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 
 | Files under `worker/` | Responsibility |
 | --- | --- |
+| `contracts.py` | Stdlib-only shared option defaults & enums (`detail_backend`, `video_encoder`, `sport`, VLM pair guard) used by `worker/` and `backend/` |
 | `run_job.py`, `packaging.py` | Single-job runner (PAR/YouTube/local), court pre-validation, `result.tar` + `worker_manifest.json` |
 | `par_io.py`, `youtube.py` | Streaming PAR HTTP GET/PUT with token redaction/retries; non-AV1 `yt-dlp` download |
 | `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp`/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |
@@ -92,8 +93,7 @@ and Mac resources. Behavior tests live in `../tests/`.
   all logs, errors, and manifests.
 - Validate `court.json` (convex 4-pt polygon >= 0.5% area, optional net >= 5%)
   and verify required local checkpoints before downloading video or starting GPU work.
-- Keep `worker/*.py` stdlib-only (no PyTorch/web/cloud SDK imports at import time)
-  so `backend/` can import `worker.dispatch` and `worker.packaging` cleanly.
+- `worker/*.py` stdlib-only isolation and shared option contracts (`worker/contracts.py`) are enforced by `../tests/test_contracts.py`.
 - Keep `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` in `worker/Dockerfile`
   so NVDEC (`libnvcuvid.so`) mounts on GCP/Tencent Spot GPUs; default YouTube
   downloads exclude AV1 (`vcodec!*=av01`) for T4/L4/RTX parity.

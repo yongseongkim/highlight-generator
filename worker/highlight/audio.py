@@ -24,6 +24,7 @@ from typing import Any
 import imageio_ffmpeg
 import numpy as np
 
+from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.pose import file_identity
 
 DEFAULT_SAMPLE_RATE = 16000
@@ -203,6 +204,22 @@ def analyze_audio_waveform(
         else:
             hits.append(candidate)
 
+    # Video-relative smash gate (top ~15% loudest strikes, floored by smash_z_threshold)
+    # prevents reverberant gyms from labeling 60-75% of routine clears as smashes.
+    if len(hits) >= 5:
+        effective_smash_z = max(smash_z_threshold, float(np.percentile([h.strength_z for h in hits], 85)))
+    else:
+        effective_smash_z = smash_z_threshold
+    hits = [
+        AudioHit(
+            time_s=h.time_s,
+            strength_z=h.strength_z,
+            high_band_energy=h.high_band_energy,
+            is_smash_audio=bool(h.strength_z >= effective_smash_z),
+        )
+        for h in hits
+    ]
+
     # 2. Rally tempo bursts (>= 3 hits spaced like a continuous rally).
     rally_bursts: list[AudioRallyBurst] = []
     if hits:
@@ -275,6 +292,7 @@ def analyze_audio_waveform(
         "summary": {
             "hit_count": len(hits),
             "smash_audio_count": sum(1 for h in hits if h.is_smash_audio),
+            "smash_z_effective": round(float(effective_smash_z), 3),
             "rally_burst_count": len(rally_bursts),
             "cheer_count": len(cheers),
         },
@@ -322,50 +340,71 @@ def audio_features_for_interval(
     start_s: float,
     end_s: float,
     *,
-    post_cheer_window_s: float = 4.0,
+    post_cheer_window_s: float = 3.0,
 ) -> dict[str, Any]:
-    """Compute bounded audio ranking features for one candidate interval [start_s, end_s]."""
+    """Compute density-normalized audio ranking features for [start_s, end_s]."""
     empty = {
         "audio_hit_count": 0,
+        "audio_hits_per_s": 0.0,
         "audio_smash_count": 0,
         "audio_peak_hit_z": 0.0,
         "audio_rally_burst_hits": 0,
+        "audio_burst_coverage": 0.0,
         "audio_post_cheer_z": 0.0,
         "audio_score": 0.0,
     }
     if not analysis or not analysis.get("has_audio") or end_s <= start_s:
         return empty
-    hits = [h for h in analysis.get("hits", []) if start_s <= h["time_s"] <= end_s]
+    duration_s = max(end_s - start_s, 1e-6)
+    all_hits = analysis.get("hits", [])
+    hits = [h for h in all_hits if start_s <= h["time_s"] <= end_s]
     smash_count = sum(1 for h in hits if h.get("is_smash_audio"))
     peak_hit_z = max((float(h["strength_z"]) for h in hits), default=0.0)
-    burst_hits = max(
-        (
-            int(b["hit_count"])
-            for b in analysis.get("rally_bursts", [])
-            if b["end_s"] >= start_s and b["start_s"] <= end_s
-        ),
-        default=0,
-    )
-    cheer_start = max(start_s, end_s - 1.5)
-    cheer_end = end_s + post_cheer_window_s
+
+    burst_hits = 0
+    burst_overlap_s = 0.0
+    for b in analysis.get("rally_bursts", []):
+        ov = min(end_s, float(b["end_s"])) - max(start_s, float(b["start_s"]))
+        if ov > 0.0:
+            burst_overlap_s += ov
+            burst_hits = max(burst_hits, int(b["hit_count"]))
+    burst_coverage = min(1.0, burst_overlap_s / duration_s)
+
+    # Attribute cheers strictly to the end of THIS rally (peak near or shortly after end_s),
+    # never letting a prior rally's opening high-five/cheer inflate a dead-time clip.
+    all_cheers = analysis.get("cheers", [])
+    cheer_lo = end_s - 0.75
+    cheer_hi = end_s + post_cheer_window_s
     post_cheer_z = max(
         (
             float(c["peak_z"])
-            for c in analysis.get("cheers", [])
-            if c["end_s"] >= cheer_start and c["start_s"] <= cheer_end
+            for c in all_cheers
+            if cheer_lo <= float(c.get("peak_s", c["start_s"])) <= cheer_hi
+            and float(c["start_s"]) >= max(start_s, end_s - 1.5)
         ),
         default=0.0,
     )
-    hit_term = -math.expm1(-len(hits) / 6.0)
-    smash_term = -math.expm1(-smash_count / 1.5)
-    burst_term = -math.expm1(-burst_hits / 6.0)
-    cheer_term = min(1.0, max(0.0, (post_cheer_z - 2.0) / 5.0)) if post_cheer_z > 2.0 else 0.0
-    score = 0.35 * hit_term + 0.25 * smash_term + 0.20 * burst_term + 0.20 * cheer_term
+
+    # Normalize densities and peaks smoothly so gym reverb doesn't saturate every clip near 1.0.
+    hits_per_s = len(hits) / max(duration_s, 1.0)
+    smash_per_s = smash_count / max(duration_s, 1.0)
+    hit_density_term = -math.expm1(-hits_per_s / 0.9)
+    smash_term = -math.expm1(-smash_per_s / 0.25)
+    burst_term = 0.6 * burst_coverage + 0.4 * (-math.expm1(-burst_hits / 8.0))
+    cheer_scale = (
+        max(6.0, float(np.percentile([float(c["peak_z"]) for c in all_cheers], 90)))
+        if len(all_cheers) >= 5
+        else 7.0
+    )
+    cheer_term = min(1.0, max(0.0, (post_cheer_z - 2.0) / max(cheer_scale - 2.0, 2.0))) if post_cheer_z > 2.0 else 0.0
+    score = 0.30 * hit_density_term + 0.30 * smash_term + 0.20 * burst_term + 0.20 * cheer_term
     return {
         "audio_hit_count": len(hits),
+        "audio_hits_per_s": round(float(hits_per_s), 3),
         "audio_smash_count": smash_count,
         "audio_peak_hit_z": round(peak_hit_z, 3),
         "audio_rally_burst_hits": burst_hits,
+        "audio_burst_coverage": round(float(burst_coverage), 4),
         "audio_post_cheer_z": round(post_cheer_z, 3),
         "audio_score": round(float(max(0.0, min(1.0, score))), 4),
     }
@@ -380,9 +419,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.sample_rate < 4000:
         parser.error("--sample-rate must be >= 4000")
     result = analyze_video_audio(args.video, sample_rate=args.sample_rate)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = args.out_dir / f"{args.video.stem}_audio.json"
-    out_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    out_path = write_json_atomic(args.out_dir / f"{args.video.stem}_audio.json", result)
     summary = result["summary"]
     print(
         f"audio    has_audio={result['has_audio']}, {summary['hit_count']} hit(s) "
