@@ -208,12 +208,10 @@ def _trim_interval_to_pose_activity(
     activity_samples: list[dict] | None,
     threshold: float,
     *,
-    pad_before_s: float = 1.0,
-    pad_after_s: float = 1.2,
     anchor_s: float | None = None,
     max_internal_lull_s: float = 3.0,
 ) -> tuple[float, float]:
-    """Trim leading/trailing pose dead-time and isolate the active segment around anchor_s."""
+    """Return the active play span inside [start_s, end_s] around anchor_s (unpadded)."""
     if not activity_samples or threshold <= 0.0 or end_s <= start_s:
         return start_s, end_s
     inside = [s for s in activity_samples if start_s <= float(s.get("time_s", -1.0)) <= end_s]
@@ -243,8 +241,8 @@ def _trim_interval_to_pose_activity(
     else:
         chosen = max(segments, key=lambda seg: seg[1] - seg[0])
 
-    trimmed_start = max(start_s, chosen[0] - pad_before_s)
-    trimmed_end = min(end_s, chosen[1] + pad_after_s)
+    trimmed_start = max(start_s, chosen[0])
+    trimmed_end = min(end_s, chosen[1])
     if trimmed_end <= trimmed_start:
         return start_s, end_s
     return trimmed_start, trimmed_end
@@ -335,8 +333,6 @@ def refine_motion_units_with_shuttle(
                 r_end,
                 activity_samples,
                 pose_thresh,
-                pad_before_s=pre_s,
-                pad_after_s=post_s,
                 anchor_s=anchor_s,
             )
         else:
@@ -366,7 +362,7 @@ def refine_motion_units_with_shuttle(
         r_end = min(duration_s, float(rally["end_s"])) if duration_s > 0 else float(rally["end_s"])
         if activity_samples and pose_thresh > 0.0:
             r_start, r_end = _trim_interval_to_pose_activity(
-                r_start, r_end, activity_samples, pose_thresh, pad_before_s=pre_s, pad_after_s=post_s
+                r_start, r_end, activity_samples, pose_thresh
             )
             ratio = _pose_active_ratio(activity_samples, r_start, r_end, pose_thresh)
             if ratio is not None and ratio < 0.25:

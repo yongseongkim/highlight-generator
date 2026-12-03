@@ -663,6 +663,62 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         score_units([crisp, bloated], [], activity_samples=samples, shuttle_analysis=shuttle)
         self.assertGreater(crisp.ranking_score, bloated.ranking_score)
 
+    def test_shuttle_refinement_applies_pre_post_padding_once_without_double_padding(self):
+        # Active play occurs on [20.0, 30.0] (motion-seeded) and [80.0, 90.0] (shuttle-only),
+        # inside wider raw TrackNetV3 rallies [15.0, 36.0] and [75.0, 96.0].
+        samples = [
+            {
+                "time_s": i * 0.5,
+                "energy": 0.9 if (20.0 <= i * 0.5 <= 30.0 or 80.0 <= i * 0.5 <= 90.0) else 0.01,
+            }
+            for i in range(240)
+        ]
+        seeded = GameUnit(
+            "badminton", "motion_candidate", 21.0, 29.0, 21.0, 29.0,
+            "motion_lull", "motion_lull", False, False, "main",
+            [SportEvent(25.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.80},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [], "hits": [],
+            "rallies": [
+                {
+                    "start_s": 15.0, "end_s": 36.0, "start_frame": 450, "end_frame": 1080,
+                    "hit_count": 4, "smash_candidate_count": 1, "net_crossings": 3,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 1000.0,
+                    "path_length_px": 1800.0, "verified": False,
+                },
+                {
+                    "start_s": 75.0, "end_s": 96.0, "start_frame": 2250, "end_frame": 2880,
+                    "hit_count": 4, "smash_candidate_count": 0, "net_crossings": 3,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 900.0,
+                    "path_length_px": 1600.0, "verified": False,
+                },
+            ],
+        }
+        refined = refine_motion_units_with_shuttle(
+            [seeded],
+            shuttle,
+            duration_s=120.0,
+            activity_samples=samples,
+            pre_s=1.0,
+            post_s=1.2,
+        )
+        self.assertEqual(len(refined), 2)
+        u_seeded, u_shuttle = refined[0], refined[1]
+
+        # play_start_s / play_end_s must capture pure active play; start_s / end_s pad once by pre_s / post_s.
+        self.assertAlmostEqual(u_seeded.play_start_s, 20.0, places=2)
+        self.assertAlmostEqual(u_seeded.play_end_s, 30.0, places=2)
+        self.assertAlmostEqual(u_seeded.start_s, 19.0, places=2)
+        self.assertAlmostEqual(u_seeded.end_s, 31.2, places=2)
+
+        self.assertAlmostEqual(u_shuttle.play_start_s, 80.0, places=2)
+        self.assertAlmostEqual(u_shuttle.play_end_s, 90.0, places=2)
+        self.assertAlmostEqual(u_shuttle.start_s, 79.0, places=2)
+        self.assertAlmostEqual(u_shuttle.end_s, 91.2, places=2)
+
     def test_nvenc_fallback_when_bundled_ffmpeg_lacks_nvenc_and_runtime_retry(self):
         _ffmpeg_supports_encoder.cache_clear()
         with patch("worker.highlight.patterns.shutil.which", return_value=None), patch(
