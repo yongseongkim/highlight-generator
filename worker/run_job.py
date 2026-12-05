@@ -80,8 +80,9 @@ class WorkerConfig:
     ytdlp_bin: str | None = None
     ytdlp_format: str = DEFAULT_YTDLP_FORMAT
     ytdlp_cookies_file: Path | None = None
-    max_highlights: int = 5
-    highlight_budget: float = 120.0
+    max_highlights: int = 0
+    highlight_budget: float = 0.0
+    max_candidate_clips: int = 0
     motion_before: float = 12.0
     motion_after: float = 8.0
     seed_percentile: float = 95.0
@@ -175,7 +176,23 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser.add_argument("--pose-model", type=Path, default=Path(environ.get("POSE_MODEL", str(models_dir / "yolo11s-pose.pt"))))
     parser.add_argument("--yoloe-model", type=Path, default=Path(environ.get("YOLOE_MODEL", str(models_dir / "yoloe-11s-seg.pt"))))
     parser.add_argument("--sam-model", type=Path, default=Path(environ.get("SAM_MODEL", str(models_dir / "sam3.pt"))))
-    parser.add_argument("--shuttle-model", type=Path, default=Path(environ["SHUTTLE_MODEL"]) if environ.get("SHUTTLE_MODEL") else None)
+    shuttle_env = environ.get("SHUTTLE_MODEL")
+    if shuttle_env is not None:
+        cleaned_shuttle = shuttle_env.strip()
+        default_shuttle_model: Path | None = (
+            None
+            if (not cleaned_shuttle or cleaned_shuttle.lower() in {"none", "off", "false"})
+            else Path(cleaned_shuttle)
+        )
+    else:
+        candidate_shuttle = models_dir / "tracknetv3.pt"
+        default_shuttle_model = candidate_shuttle if candidate_shuttle.is_file() else None
+    parser.add_argument("--shuttle-model", type=Path, default=default_shuttle_model)
+    parser.add_argument(
+        "--no-shuttle",
+        action="store_true",
+        help="disable TrackNetV3 shuttle tracking even if models/tracknetv3.pt is present",
+    )
     parser.add_argument("--shuttle-stride", type=int, default=_env_int(environ, "SHUTTLE_STRIDE", 1))
     parser.add_argument(
         "--no-audio",
@@ -219,8 +236,9 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser.add_argument("--court-json", default=environ.get("COURT_JSON") or None)
     parser.add_argument("--court-json-b64", default=environ.get("COURT_JSON_B64") or None)
 
-    parser.add_argument("--max-highlights", type=int, default=_env_int(environ, "MAX_HIGHLIGHTS", 5))
-    parser.add_argument("--highlight-budget", type=float, default=_env_float(environ, "HIGHLIGHT_BUDGET", 120.0))
+    parser.add_argument("--max-highlights", type=int, default=_env_int(environ, "MAX_HIGHLIGHTS", 0))
+    parser.add_argument("--highlight-budget", type=float, default=_env_float(environ, "HIGHLIGHT_BUDGET", 0.0))
+    parser.add_argument("--max-candidate-clips", type=int, default=_env_int(environ, "MAX_CANDIDATE_CLIPS", 0))
     parser.add_argument("--motion-before", type=float, default=_env_float(environ, "MOTION_BEFORE", 12.0))
     parser.add_argument("--motion-after", type=float, default=_env_float(environ, "MOTION_AFTER", 8.0))
     parser.add_argument("--seed-percentile", type=float, default=_env_float(environ, "SEED_PERCENTILE", 95.0))
@@ -253,8 +271,10 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     if args.result_par_url:
         validate_par_url(args.result_par_url, allow_http=args.allow_http)
 
-    if args.max_highlights < 1 or not math.isfinite(args.highlight_budget) or args.highlight_budget <= 0:
-        raise ValueError("--max-highlights and --highlight-budget must be positive")
+    if args.max_highlights < 0 or not math.isfinite(args.highlight_budget) or args.highlight_budget < 0:
+        raise ValueError("--max-highlights and --highlight-budget must be nonnegative (0 = auto)")
+    if args.max_candidate_clips < -1:
+        raise ValueError("--max-candidate-clips must be -1 (recommended only), 0 (auto), or positive")
     if not all(math.isfinite(v) and v > 0 for v in (args.motion_before, args.motion_after, args.pose_fps)):
         raise ValueError("--motion-before, --motion-after, and --pose-fps must be finite and positive")
     if not math.isfinite(args.seed_percentile) or not 50.0 <= args.seed_percentile < 100.0:
@@ -295,7 +315,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         pose_model=args.pose_model,
         yoloe_model=args.yoloe_model,
         sam_model=args.sam_model,
-        shuttle_model=args.shuttle_model,
+        shuttle_model=None if args.no_shuttle else args.shuttle_model,
         shuttle_stride=args.shuttle_stride,
         enable_audio=not args.no_audio,
         pose_batch_size=args.pose_batch_size,
@@ -319,6 +339,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         ytdlp_cookies_file=args.ytdlp_cookies_file,
         max_highlights=args.max_highlights,
         highlight_budget=args.highlight_budget,
+        max_candidate_clips=args.max_candidate_clips,
         motion_before=args.motion_before,
         motion_after=args.motion_after,
         seed_percentile=args.seed_percentile,
@@ -420,6 +441,7 @@ def build_plays_command(
         "--seed-percentile", str(config.seed_percentile),
         "--max-highlights", str(config.max_highlights),
         "--highlight-budget", str(config.highlight_budget),
+        "--max-candidate-clips", str(config.max_candidate_clips),
         "--out-dir", str(plays_dir),
         "--reel",
     ]

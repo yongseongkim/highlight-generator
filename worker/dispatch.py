@@ -55,8 +55,9 @@ class WorkerJobSpec:
     vlm_model: str | None = None
     vlm_api_key: str | None = None
     vlm_top_k: int = 12
-    max_highlights: int = 5
-    highlight_budget: float = 120.0
+    max_highlights: int = 0
+    highlight_budget: float = 0.0
+    max_candidate_clips: int = 0
     motion_before: float = 12.0
     motion_after: float = 8.0
     seed_percentile: float = 95.0
@@ -106,6 +107,7 @@ class WorkerJobSpec:
             "COURT_JSON_B64": court_b64,
             "MAX_HIGHLIGHTS": str(self.max_highlights),
             "HIGHLIGHT_BUDGET": str(self.highlight_budget),
+            "MAX_CANDIDATE_CLIPS": str(self.max_candidate_clips),
             "MOTION_BEFORE": str(self.motion_before),
             "MOTION_AFTER": str(self.motion_after),
             "SEED_PERCENTILE": str(self.seed_percentile),
@@ -268,6 +270,7 @@ class LocalWorkerDispatcher:
             ytdlp_format=spec.ytdlp_format,
             max_highlights=spec.max_highlights,
             highlight_budget=spec.highlight_budget,
+            max_candidate_clips=spec.max_candidate_clips,
             motion_before=spec.motion_before,
             motion_after=spec.motion_after,
             seed_percentile=spec.seed_percentile,

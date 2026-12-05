@@ -17,10 +17,17 @@ import os
 from pathlib import Path
 import time
 
-from worker.contracts import DEFAULT_VIDEO_ENCODER, VIDEO_ENCODERS, validate_vlm_pair
+from worker.contracts import (
+    DEFAULT_VIDEO_ENCODER,
+    VIDEO_ENCODERS,
+    resolve_candidate_pool_limit,
+    resolve_recommended_limits,
+    validate_vlm_pair,
+)
 from worker.highlight.activity import activity_events, court_activity
 from worker.highlight.audio import analyze_video_audio, load_audio_evidence
 from worker.highlight.court import Court, load_net, load_polygon
+from worker.highlight.debug_overlay import DebugOverlayRenderer
 from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.game_units import (
     SportEvent,
@@ -57,26 +64,58 @@ def read_events(path: Path, video: Path, sport: str) -> list[SportEvent]:
 
 
 def write_review(path: Path, report: dict) -> None:
-    cards = []
     esc = html.escape
-    for i, unit in enumerate(report["selected_units"], 1):
+    items = report.get("candidate_clips") or report.get("selected_units", [])
+    selected_count = len(report.get("selected_units", []))
+    total_units = len(report.get("units", items))
+    note = ("Strong motion peaks anchor these bounded context proposals. Local lulls and search limits are editorial cuts, not verified rally boundaries or scores."
+            if report["mode"] == "motion_seed_expansion" else
+            "Pose activity alone cannot establish service or ground contact. These are activity-boundary proposals."
+            if report["mode"] == "pose_activity_estimates" else
+            "Units follow the supplied sport events. Verification flags come from the event source, independently of highlight ranking.")
+
+    reels_html = []
+    if report.get("reel"):
+        reels_html.append(
+            f'<div class="reel-card"><h3>추천 하이라이트 합본 ({selected_count}개)</h3>'
+            f'<video controls preload="none" src="{esc(report["reel"], quote=True)}"></video></div>'
+        )
+    if report.get("debug_reel"):
+        reels_html.append(
+            f'<div class="reel-card"><h3>추천 디버그 오버레이 합본</h3>'
+            f'<video controls preload="none" src="{esc(report["debug_reel"], quote=True)}"></video></div>'
+        )
+    reels_section = f'<section class="reels">{"".join(reels_html)}</section>' if reels_html else ""
+
+    cards = []
+    for idx, unit in enumerate(items, 1):
+        rank = int(unit.get("rank", idx))
+        recommended = bool(unit.get("recommended", True))
         media = f'<video controls preload="none" src="{esc(unit["clip"], quote=True)}"></video>' if unit.get("clip") else ""
-        seeds = [event for event in unit["events"] if event["kind"] == "motion_peak"]
-        seed_note = ('<p>Motion peaks: ' + ', '.join(f'{event["time_s"]:.2f}s (energy {event["data"]["energy"]:.2f})' for event in seeds)
-                     + '. Movement intensity is a ranking signal, not a confidence probability.</p>') if seeds else ""
-        feats = unit["features"]
+        debug_media = (
+            f'<details><summary>Debug overlay (pose / shuttle / audio HUD)</summary>'
+            f'<video controls preload="none" src="{esc(unit["debug_clip"], quote=True)}"></video></details>'
+            if unit.get("debug_clip")
+            else ""
+        )
+        seeds = [event for event in unit.get("events", []) if event["kind"] == "motion_peak"]
+        seed_note = ('<p class="meta">Motion peaks: ' + ', '.join(f'{event["time_s"]:.2f}s (energy {event["data"]["energy"]:.2f})' for event in seeds)
+                     + '.</p>') if seeds else ""
+        feats = unit.get("features", {})
         extras = []
+        if feats.get("pose_active_ratio") is not None:
+            extras.append(f'Active: {float(feats["pose_active_ratio"]) * 100:.0f}%')
         if feats.get("shuttle_hit_count") or feats.get("shuttle_net_crossings"):
             extras.append(
-                f'Shuttle (TrackNetV3): {feats.get("shuttle_hit_count", 0)} hit(s), '
-                f'{feats.get("shuttle_net_crossings", 0)} net crossing(s), '
-                f'{feats.get("shuttle_smash_count", 0)} smash candidate(s).'
+                f'Shuttle: {feats.get("shuttle_hit_count", 0)}h / '
+                f'{feats.get("shuttle_smash_count", 0)}sm / '
+                f'{feats.get("shuttle_net_crossings", 0)}net'
             )
         if feats.get("audio_hit_count") or feats.get("audio_post_cheer_z", 0) > 0:
             extras.append(
-                f'Audio: {feats.get("audio_hit_count", 0)} hit peak(s), '
-                f'{feats.get("audio_smash_count", 0)} smash audio peak(s), '
-                f'post-rally cheer z={feats.get("audio_post_cheer_z", 0.0):.2f}.'
+                f'Audio: {feats.get("audio_hit_count", 0)}h / '
+                f'{feats.get("audio_smash_count", 0)}sm / '
+                f'cheer z={feats.get("audio_post_cheer_z", 0.0):.1f}'
             )
         vlm = feats.get("vlm_review")
         if isinstance(vlm, dict):
@@ -84,21 +123,73 @@ def write_review(path: Path, report: dict) -> None:
                 f'VLM ({esc(str(vlm.get("decision", "")))}, {float(vlm.get("interest_score", 0)):.1f}/10): '
                 f'{esc(str(vlm.get("reason", "")))}'
             )
-        extra_html = "".join(f"<p>{line}</p>" for line in extras)
-        cards.append(f'<article><h2>{i}. {esc(unit["unit_type"])} · {unit["play_start_s"]:.2f}–{unit["play_end_s"]:.2f}s</h2>'
-                     f'{media}<p>Boundary status: {esc(unit["boundary_status"])}. '
-                     f'Start: {esc(unit["start_reason"])}. End: {esc(unit["end_reason"])}.</p>'
-                     f'<p>Interest score: {unit["ranking_score"]:.3f}; action pattern matches: {feats["action_match_count"]}.</p>'
-                     f'{seed_note}{extra_html}</article>')
-    note = ("Strong motion peaks anchor these bounded context proposals. Local lulls and search limits are editorial cuts, not verified rally boundaries or scores."
-            if report["mode"] == "motion_seed_expansion" else
-            "Pose activity alone cannot establish service or ground contact. These are activity-boundary proposals."
-            if report["mode"] == "pose_activity_estimates" else
-            "Units follow the supplied sport events. Verification flags come from the event source, independently of highlight ranking.")
-    path.write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Game-unit highlight review</title><style>body{font:17px system-ui;max-width:1050px;margin:30px auto;padding:0 20px;background:#f4f6f8;color:#19232d}article{background:white;padding:20px;margin:20px 0;border-radius:12px}video{width:100%}p{line-height:1.5}</style>
-<h1>Rallies and scoring plays</h1><p>''' + esc(note) + '</p>' + ''.join(cards) +
-                    ('<p>No whole units fit the current selection criteria. No rally was shortened to fit the budget.</p>' if not cards else '') + '</html>')
+        extra_html = f'<p class="meta">{" · ".join(extras)}</p>' if extras else ""
+        rec_badge = '<span class="badge rec">추천</span>' if recommended else '<span class="badge">후보</span>'
+        dur = max(0.0, float(unit["end_s"]) - float(unit["start_s"]))
+        cards.append(
+            f'<article class="card{" is-rec" if recommended else ""}" '
+            f'data-rank="{rank}" data-chrono="{idx}" data-rec="{"1" if recommended else "0"}">'
+            f'<h3>{rec_badge} <span class="badge score">#{rank}위 · {unit["ranking_score"]:.3f}</span> '
+            f'{esc(unit["unit_type"])} · {unit["play_start_s"]:.2f}–{unit["play_end_s"]:.2f}s ({dur:.1f}s)</h3>'
+            f'{media}{debug_media}'
+            f'<p class="meta">Boundary: {esc(unit["boundary_status"])} ({esc(unit["start_reason"])} → {esc(unit["end_reason"])}) · '
+            f'Actions: {feats.get("action_match_count", 0)}</p>'
+            f'{seed_note}{extra_html}</article>'
+        )
+
+    controls = (
+        '<div class="controls">'
+        '<button type="button" class="btn active" data-sort="rank">순위순</button>'
+        '<button type="button" class="btn" data-sort="chrono">경기 시간순</button>'
+        '<span class="sep"></span>'
+        '<button type="button" class="btn active" data-filter="all">전체 후보</button>'
+        '<button type="button" class="btn" data-filter="rec">추천만</button>'
+        '<button type="button" class="btn" data-filter="top10">상위 10개</button>'
+        '<button type="button" class="btn" data-filter="top20">상위 20개</button>'
+        f'<span class="summary">추천 {selected_count}개 · 후보 클립 {len(items)}개 / 전체 탐지 {total_units}개</span>'
+        '</div>'
+    ) if cards else ""
+
+    script = (
+        '<script>'
+        '(function(){var grid=document.getElementById("cards");if(!grid)return;'
+        'var sort="rank",filter="all";'
+        'function apply(){var els=[].slice.call(grid.children);'
+        'els.sort(function(a,b){return sort==="rank"?(+a.dataset.rank)-(+b.dataset.rank):(+a.dataset.chrono)-(+b.dataset.chrono);});'
+        'els.forEach(function(el){grid.appendChild(el);var r=+el.dataset.rank,rec=el.dataset.rec==="1";'
+        'var show=filter==="all"||(filter==="rec"&&rec)||(filter==="top10"&&r<=10)||(filter==="top20"&&r<=20);'
+        'el.style.display=show?"":"none";});}'
+        'document.querySelectorAll("[data-sort]").forEach(function(b){b.onclick=function(){sort=b.dataset.sort;'
+        'document.querySelectorAll("[data-sort]").forEach(function(x){x.classList.toggle("active",x===b);});apply();};});'
+        'document.querySelectorAll("[data-filter]").forEach(function(b){b.onclick=function(){filter=b.dataset.filter;'
+        'document.querySelectorAll("[data-filter]").forEach(function(x){x.classList.toggle("active",x===b);});apply();};});'
+        'apply();})();</script>'
+    ) if cards else ""
+
+    path.write_text(
+        '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<title>Highlight review</title><style>'
+        'body{font:15px/1.5 system-ui,-apple-system,sans-serif;max-width:1240px;margin:24px auto;padding:0 18px 48px;background:#0f1419;color:#e7edf3}'
+        'h1{font-size:22px;margin:0 0 8px}p.note{color:#9ab0c4;margin:0 0 16px}'
+        '.reels{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin:0 0 18px}'
+        '.reel-card,.card{background:#182028;border:1px solid #26323f;border-radius:12px;padding:14px}'
+        '.card.is-rec{border-color:#2f6b4f}.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px;padding:10px 12px;background:#182028;border:1px solid #26323f;border-radius:10px}'
+        '.btn{background:#1c2733;color:#e7edf3;border:1px solid #26323f;border-radius:999px;padding:6px 12px;cursor:pointer;font-size:13px;font-weight:600}'
+        '.btn.active{background:#1f4f7a;border-color:#4ea8ee;color:#fff}.sep{width:1px;height:20px;background:#26323f}'
+        '.summary{margin-left:auto;color:#9ab0c4;font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px}'
+        'h3{font-size:14.5px;margin:0 0 8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}'
+        '.badge{font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:#242f3a;color:#9ab0c4}'
+        '.badge.rec{background:#144a32;color:#7ef2b8}.badge.score{background:#1a3f63;color:#8fd3ff}'
+        'video{width:100%;border-radius:8px;background:#000}p.meta{color:#9ab0c4;font-size:12.5px;margin:8px 0 0}'
+        'details{margin-top:8px}summary{cursor:pointer;color:#6bc1ff;font-size:13px}'
+        '</style>'
+        f'<h1>경기 장면 후보 및 추천 하이라이트</h1><p class="note">{esc(note)}</p>'
+        f'{reels_section}{controls}'
+        + (f'<section class="grid" id="cards">{"".join(cards)}</section>{script}'
+           if cards else '<p>No whole units fit the current selection criteria. No rally was shortened to fit the budget.</p>')
+        + '</html>',
+        encoding="utf-8",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -117,12 +208,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--court", type=Path, help="required whenever poses contribute")
     parser.add_argument("--court-id", default="main", help="ignore observations assigned to other courts")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/plays"))
-    parser.add_argument("--max-highlights", type=int, default=5)
-    parser.add_argument("--highlight-budget", type=float, default=120)
+    parser.add_argument("--max-highlights", type=int, default=0, help="recommended clip count (0 = auto duration-proportional ~0.5/min)")
+    parser.add_argument("--highlight-budget", type=float, default=0.0, help="recommended reel duration budget in seconds (0 = auto 20%% of duration)")
+    parser.add_argument(
+        "--max-candidate-clips",
+        type=int,
+        default=0,
+        help="candidate scene clip pool cap (0 = auto duration-proportional ~4/min, -1 = recommended clips only)",
+    )
     parser.add_argument("--verified-only", action="store_true", help="only select units with both boundary observations verified")
     parser.add_argument("--idle-seconds", type=float, default=2.5)
     parser.add_argument("--motion-before", type=float, default=12, help="maximum motion context before a peak, seconds")
     parser.add_argument("--motion-after", type=float, default=8, help="maximum motion context after a peak, seconds")
+    parser.add_argument("--pre-seconds", type=float, default=0.65, help="clip lead-in padding before play_start_s, seconds (default: 0.65)")
+    parser.add_argument("--post-seconds", type=float, default=0.75, help="clip follow-through padding after play_end_s, seconds (default: 0.75)")
     parser.add_argument("--seed-percentile", type=float, default=95, help="video-relative motion gate in [50, 100)")
     parser.add_argument("--vlm-api-url", help="optional OpenAI-compatible Vision API URL (e.g. Gemini/OpenAI/local Qwen3-VL)")
     parser.add_argument("--vlm-model", help="VLM model ID for candidate reranking")
@@ -138,19 +237,30 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--no-clips", action="store_true")
     parser.add_argument("--reel", action="store_true")
+    parser.add_argument(
+        "--debug-overlay",
+        action="store_true",
+        help="export selected highlight clips with pose, court, shuttle, audio, and energy HUD overlays",
+    )
     args = parser.parse_args(argv)
     if args.max_highlights < 0 or not math.isfinite(args.highlight_budget) or args.highlight_budget < 0:
         parser.error("Counts and duration budget must be nonnegative")
+    if args.max_candidate_clips < -1:
+        parser.error("--max-candidate-clips must be -1 (recommended only), 0 (auto), or positive")
     if not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("--idle-seconds must be finite and positive")
     if args.reel and args.no_clips:
         parser.error("--reel requires clip export")
+    if args.debug_overlay and args.no_clips:
+        parser.error("--debug-overlay requires clip export")
     if args.estimate_from_poses and (args.sport != "badminton" or args.poses is None):
         parser.error("Activity estimates require badminton and --poses")
     if args.motion_seeds and args.poses is None:
         parser.error("--motion-seeds requires --poses")
     if not all(math.isfinite(v) and v > 0 for v in (args.motion_before, args.motion_after)):
         parser.error("Motion context limits must be finite and positive")
+    if not all(math.isfinite(v) and v >= 0 for v in (args.pre_seconds, args.post_seconds)):
+        parser.error("--pre-seconds and --post-seconds must be finite and nonnegative")
     if not math.isfinite(args.seed_percentile) or not 50 <= args.seed_percentile < 100:
         parser.error("--seed-percentile must be in [50, 100)")
     if args.poses is not None and args.court is None:
@@ -241,8 +351,12 @@ def main(argv: list[str] | None = None) -> None:
                 duration,
                 court_id=args.court_id,
                 activity_samples=samples,
+                pre_s=args.pre_seconds,
+                post_s=args.post_seconds,
             )
             diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", []))
+            diagnostics["clip_pre_seconds"] = args.pre_seconds
+            diagnostics["clip_post_seconds"] = args.post_seconds
         diagnostics.update(seed_threshold=threshold, seed_count=len(events), context_candidates=len(units))
         mode = "motion_seed_expansion"
     elif args.estimate_from_poses:
@@ -294,12 +408,38 @@ def main(argv: list[str] | None = None) -> None:
         t_vlm = time.perf_counter()
         candidates_for_selection, vlm_report = rerank_candidates_with_vlm(args.video, units, vlm_config)
         timings["vlm_rerank_s"] = time.perf_counter() - t_vlm
+    eff_max_highlights, eff_budget_s = resolve_recommended_limits(
+        duration,
+        max_highlights=args.max_highlights,
+        highlight_budget=args.highlight_budget,
+    )
     selected = select_units(
         candidates_for_selection,
-        max_highlights=args.max_highlights,
-        budget_s=args.highlight_budget,
+        max_highlights=eff_max_highlights,
+        budget_s=eff_budget_s,
         verified_only=args.verified_only,
     )
+    ranked_all = sorted(candidates_for_selection, key=lambda u: (-u.ranking_score, u.play_start_s))
+    rank_map = {id(u): rank for rank, u in enumerate(ranked_all, 1)}
+    selected_ids = {id(u) for u in selected}
+    pool_limit = resolve_candidate_pool_limit(
+        duration,
+        max_candidate_clips=args.max_candidate_clips,
+        min_required=len(selected),
+    )
+    exported_pool = list(selected)
+    for unit in ranked_all:
+        if len(exported_pool) >= pool_limit:
+            break
+        if id(unit) in selected_ids:
+            continue
+        if args.verified_only and unit.boundary_status != "verified":
+            continue
+        if unit.end_s <= unit.start_s:
+            continue
+        exported_pool.append(unit)
+    exported_pool.sort(key=lambda u: (u.play_start_s, u.play_end_s))
+
     timings["interest_ranking_s"] = time.perf_counter() - t0
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if audio_analysis is not None and args.audio_evidence is None:
@@ -311,21 +451,77 @@ def main(argv: list[str] | None = None) -> None:
         vlm_saved_name = vlm_out.name
 
     t0 = time.perf_counter()
-    clips, windows = [], []
+    clips, debug_clips, candidate_windows, selected_windows = [], [], [], []
     exporter = None if args.no_clips else ClipExporter(args.video_encoder)
-    for i, unit in enumerate(selected, 1):
-        window = {**asdict(unit), "boundary_status": unit.boundary_status}
+    clips_dir = args.out_dir / "clips"
+    if exporter is not None and exported_pool:
+        clips_dir.mkdir(parents=True, exist_ok=True)
+    debug_renderer = (
+        DebugOverlayRenderer(
+            video=args.video,
+            exporter=exporter,
+            poses=poses,
+            court=court,
+            shuttle_analysis=shuttle_analysis,
+            audio_analysis=audio_analysis,
+            sam_details=details,
+            activity_samples=samples if args.motion_seeds else None,
+        )
+        if args.debug_overlay and exporter is not None and selected
+        else None
+    )
+    debug_elapsed = 0.0
+    rec_seq = 0
+    for i, unit in enumerate(exported_pool, 1):
+        is_recommended = id(unit) in selected_ids
+        rank = rank_map.get(id(unit), i)
+        window = {
+            **asdict(unit),
+            "id": f"c{i:02d}",
+            "rank": rank,
+            "recommended": is_recommended,
+            "boundary_status": unit.boundary_status,
+        }
         if exporter is not None:
-            clip = args.out_dir / f"{args.video.stem}_play{i}_{unit.unit_type}.mp4"
+            clip = clips_dir / f"{args.video.stem}_clip{i:02d}_{unit.unit_type}.mp4"
             exporter.cut_clip(args.video, unit.start_s, unit.end_s, clip)
-            window["clip"] = clip.name
-            clips.append(clip)
-        windows.append(window)
+            window["clip"] = f"clips/{clip.name}"
+            if is_recommended:
+                clips.append(clip)
+        if is_recommended:
+            rec_seq += 1
+            if debug_renderer is not None:
+                t_dbg = time.perf_counter()
+                debug_clip = clips_dir / f"{args.video.stem}_clip{i:02d}_{unit.unit_type}_debug.mp4"
+                debug_renderer.render_unit(unit, debug_clip, rank=rec_seq)
+                window["debug_clip"] = f"clips/{debug_clip.name}"
+                debug_clips.append(debug_clip)
+                debug_elapsed += time.perf_counter() - t_dbg
+            selected_windows.append(window)
+        candidate_windows.append(window)
     reel = args.out_dir / f"{args.video.stem}_plays.mp4"
     if args.reel and clips:
         _reel(clips, reel)
+    debug_reel = args.out_dir / f"{args.video.stem}_plays_debug.mp4"
+    if args.reel and debug_clips:
+        t_dbg = time.perf_counter()
+        _reel(debug_clips, debug_reel)
+        debug_elapsed += time.perf_counter() - t_dbg
     timings["export_s"] = time.perf_counter() - t0
+    if args.debug_overlay:
+        timings["debug_overlay_s"] = debug_elapsed
     timings["total_before_json_s"] = time.perf_counter() - started
+    selection_policy = {
+        "duration_s": round(float(duration), 2),
+        "requested_max_highlights": args.max_highlights,
+        "effective_max_highlights": eff_max_highlights,
+        "requested_highlight_budget_s": args.highlight_budget,
+        "effective_highlight_budget_s": eff_budget_s,
+        "requested_max_candidate_clips": args.max_candidate_clips,
+        "effective_candidate_clip_limit": pool_limit,
+        "exported_candidate_count": len(candidate_windows),
+        "recommended_count": len(selected_windows),
+    }
     report = {
         "video": str(args.video.resolve()),
         "sport": args.sport,
@@ -353,13 +549,17 @@ def main(argv: list[str] | None = None) -> None:
             else None
         ),
         "video_encoder": args.video_encoder,
+        "video_encoder_actual": exporter.resolved_encoder if exporter is not None else None,
         "timing": timings,
         "events": [asdict(e) for e in events],
         "activity_samples": samples,
         "diagnostics": diagnostics,
+        "selection_policy": selection_policy,
         "units": [{**asdict(u), "boundary_status": u.boundary_status} for u in units],
-        "selected_units": windows,
+        "candidate_clips": candidate_windows,
+        "selected_units": selected_windows,
         "reel": reel.name if args.reel and clips else None,
+        "debug_reel": debug_reel.name if args.reel and debug_clips else None,
         "note": (
             "Motion seed cuts are bounded context proposals around strong motion peaks; local lulls or search limits do not verify rally boundaries."
             if mode == "motion_seed_expansion" else
@@ -370,7 +570,10 @@ def main(argv: list[str] | None = None) -> None:
     }
     json_path = write_json_atomic(args.out_dir / f"{args.video.stem}_plays.json", report)
     write_review(args.out_dir / "review.html", report)
-    print(f"units    {len(selected)} selected / {len(units)} total ({sum(u.end_s - u.start_s for u in selected):.1f}s)")
+    print(
+        f"units    {len(selected)} recommended / {len(exported_pool)} exported / {len(units)} total "
+        f"(rec {sum(u.end_s - u.start_s for u in selected):.1f}s)"
+    )
     print(f"saved    {json_path}")
 
 

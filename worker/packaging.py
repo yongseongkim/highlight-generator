@@ -104,6 +104,18 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _resolve_plays_relpath(plays_dir: Path, raw_rel: str) -> tuple[str, Path]:
+    """Safely resolve a relative artifact path inside plays_dir (e.g. 'clips/foo.mp4')."""
+    rel_path = Path(raw_rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+        raise ValueError(f"Unsafe plays artifact path: {raw_rel!r}")
+    plays_root = plays_dir.resolve()
+    resolved = (plays_root / rel_path).resolve()
+    if not resolved.is_relative_to(plays_root):
+        raise ValueError(f"plays artifact escapes plays_dir: {raw_rel!r}")
+    return f"plays/{rel_path.as_posix()}", resolved
+
+
 def collect_output_files(
     *,
     video_stem: str,
@@ -132,30 +144,81 @@ def collect_output_files(
     members: list[tuple[str, Path]] = list(required)
     seen_arcnames = {arc for arc, _ in members}
 
+    def _add_member(arc: str, src: Path) -> None:
+        if arc not in seen_arcnames:
+            members.append((arc, src))
+            seen_arcnames.add(arc)
+
     reel_arc: str | None = None
     reel_name = plays_report.get("reel")
     if reel_name:
-        reel_path = plays_dir / Path(reel_name).name
+        reel_arc, reel_path = _resolve_plays_relpath(plays_dir, str(reel_name))
         if not reel_path.is_file():
             raise FileNotFoundError(f"plays.json references missing reel: {reel_path}")
-        reel_arc = f"plays/{reel_path.name}"
-        if reel_arc not in seen_arcnames:
-            members.append((reel_arc, reel_path))
-            seen_arcnames.add(reel_arc)
+        _add_member(reel_arc, reel_path)
+
+    debug_reel_arc: str | None = None
+    debug_reel_name = plays_report.get("debug_reel")
+    if debug_reel_name:
+        debug_reel_arc, debug_reel_path = _resolve_plays_relpath(plays_dir, str(debug_reel_name))
+        if debug_reel_path.is_file():
+            _add_member(debug_reel_arc, debug_reel_path)
+        else:
+            debug_reel_arc = None
+
+    raw_candidates = plays_report.get("candidate_clips")
+    if not isinstance(raw_candidates, list):
+        raw_candidates = plays_report.get("selected_units", [])
 
     clip_arcs: list[str] = []
-    for unit in plays_report.get("selected_units", []):
+    candidate_clips_meta: list[dict[str, Any]] = []
+    for idx, unit in enumerate(raw_candidates, 1):
         clip_name = unit.get("clip")
         if not clip_name:
             continue
-        clip_path = plays_dir / Path(clip_name).name
+        clip_arc, clip_path = _resolve_plays_relpath(plays_dir, str(clip_name))
         if not clip_path.is_file():
             raise FileNotFoundError(f"plays.json references missing clip: {clip_path}")
-        clip_arc = f"plays/{clip_path.name}"
-        clip_arcs.append(clip_arc)
-        if clip_arc not in seen_arcnames:
-            members.append((clip_arc, clip_path))
-            seen_arcnames.add(clip_arc)
+        _add_member(clip_arc, clip_path)
+
+        debug_clip_arc: str | None = None
+        if unit.get("debug_clip"):
+            d_arc, d_path = _resolve_plays_relpath(plays_dir, str(unit["debug_clip"]))
+            if d_path.is_file():
+                _add_member(d_arc, d_path)
+                debug_clip_arc = d_arc
+
+        recommended = bool(unit.get("recommended", True))
+        if recommended:
+            clip_arcs.append(clip_arc)
+        feats = unit.get("features") or {}
+        start_s = float(unit.get("start_s", 0.0))
+        end_s = float(unit.get("end_s", 0.0))
+        candidate_clips_meta.append({
+            "id": str(unit.get("id") or f"c{idx:02d}"),
+            "rank": int(unit.get("rank", idx)),
+            "recommended": recommended,
+            "path": clip_arc,
+            "clip_name": clip_path.name,
+            "debug_path": debug_clip_arc,
+            "unit_type": str(unit.get("unit_type", "motion_candidate")),
+            "play_start_s": round(float(unit.get("play_start_s", start_s)), 2),
+            "play_end_s": round(float(unit.get("play_end_s", end_s)), 2),
+            "start_s": round(start_s, 2),
+            "end_s": round(end_s, 2),
+            "duration_s": round(max(0.0, end_s - start_s), 2),
+            "ranking_score": round(float(unit.get("ranking_score", 0.0)), 4),
+            "start_reason": str(unit.get("start_reason", "")),
+            "end_reason": str(unit.get("end_reason", "")),
+            "boundary_status": str(unit.get("boundary_status", "estimated")),
+            "pose_active_ratio": feats.get("pose_active_ratio"),
+            "shuttle_hit_count": int(feats.get("shuttle_hit_count", 0) or 0),
+            "shuttle_smash_count": int(feats.get("shuttle_smash_count", 0) or 0),
+            "shuttle_net_crossings": int(feats.get("shuttle_net_crossings", 0) or 0),
+            "audio_hit_count": int(feats.get("audio_hit_count", 0) or 0),
+            "audio_smash_count": int(feats.get("audio_smash_count", 0) or 0),
+            "audio_post_cheer_z": round(float(feats.get("audio_post_cheer_z", 0.0) or 0.0), 2),
+        })
 
     # Optional court diagnostic, TrackNetV3 shuttle, audio DSP, and VLM review artifacts
     shuttle_arc: str | None = None
@@ -165,9 +228,7 @@ def collect_output_files(
             arc = f"detect/{extra_name}"
             if extra_name.endswith("_shuttle.json"):
                 shuttle_arc = arc
-            if arc not in seen_arcnames:
-                members.append((arc, extra_path))
-                seen_arcnames.add(arc)
+            _add_member(arc, extra_path)
 
     audio_arc: str | None = None
     vlm_arc: str | None = None
@@ -179,14 +240,16 @@ def collect_output_files(
                 audio_arc = arc
             elif extra_name == "vlm_review.json":
                 vlm_arc = arc
-            if arc not in seen_arcnames:
-                members.append((arc, extra_path))
-                seen_arcnames.add(arc)
+            _add_member(arc, extra_path)
 
     summary = {
         "reel": reel_arc,
+        "debug_reel": debug_reel_arc,
         "clips": clip_arcs,
+        "candidate_clips": candidate_clips_meta,
+        "candidate_clip_count": len(candidate_clips_meta),
         "selected_unit_count": len(plays_report.get("selected_units", [])),
+        "selection_policy": plays_report.get("selection_policy"),
         "review_html": "plays/review.html",
         "plays_json": f"plays/{plays_json_path.name}",
         "poses_npz": f"detect/{poses_path.name}",

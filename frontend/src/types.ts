@@ -47,12 +47,69 @@ export interface WorkersResponse {
   workers: WorkerHeartbeatInfo[];
 }
 
+export interface CandidateClip {
+  id: string;
+  rank: number;
+  recommended: boolean;
+  path: string;
+  clip_name?: string;
+  clip_url: string;
+  debug_clip_url?: string | null;
+  file_id?: string;
+  unit_type: string;
+  play_start_s: number;
+  play_end_s: number;
+  start_s: number;
+  end_s: number;
+  duration_s: number;
+  ranking_score: number;
+  start_reason?: string;
+  end_reason?: string;
+  boundary_status?: string;
+  pose_active_ratio?: number | null;
+  shuttle_hit_count?: number;
+  shuttle_smash_count?: number;
+  shuttle_net_crossings?: number;
+  audio_hit_count?: number;
+  audio_smash_count?: number;
+  audio_post_cheer_z?: number;
+}
+
+export interface CustomReelRecord {
+  id: string;
+  reel_url: string;
+  file_id?: string;
+  candidate_ids: string[];
+  clip_count: number;
+  duration_s: number;
+  order: "chronological" | "selection" | string;
+  created_at: string;
+}
+
+export interface SelectionPolicy {
+  duration_s: number;
+  requested_max_highlights: number;
+  effective_max_highlights: number;
+  requested_highlight_budget_s: number;
+  effective_highlight_budget_s: number;
+  requested_max_candidate_clips: number;
+  effective_candidate_clip_limit: number;
+  exported_candidate_count: number;
+  recommended_count: number;
+}
+
 export interface PublishResult {
   mode: "local" | "gdrive" | string;
   folder_id?: string;
   folder_url?: string | null;
+  clips_folder_id?: string | null;
+  clips_folder_url?: string | null;
   reel_url?: string | null;
+  debug_reel_url?: string | null;
   clip_urls?: string[];
+  candidates?: CandidateClip[];
+  selection_policy?: SelectionPolicy | null;
+  custom_reels?: CustomReelRecord[];
   review_url?: string | null;
   poses_url?: string | null;
   shared_with?: string[];
@@ -104,7 +161,17 @@ export interface StartJobPayload {
   target: WorkerTargetOption;
   max_highlights: number;
   highlight_budget: number;
+  max_candidate_clips: number;
   motion_before: number;
   motion_after: number;
   seed_percentile: number;
+}
+
+export interface BuildCustomReelPayload {
+  candidate_ids: string[];
+  order: "chronological" | "selection";
+}
+
+export interface BuildCustomReelResponse extends CustomReelRecord {
+  job: JobRecord;
 }

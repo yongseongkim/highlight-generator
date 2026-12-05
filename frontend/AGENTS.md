@@ -19,9 +19,11 @@ Vite + React + TypeScript static SPA served Same-Origin by `backend/` (no separa
 | `App.tsx`, `styles.css` | Session gate (`/api/me`, `/auth/login`), topbar worker status, adaptive polling |
 | `api.ts`, `types.ts` | Same-Origin fetch client, `XMLHttpRequest` progress `PUT` upload, API types |
 | `courtGeometry.ts`, `courtGeometry.test.ts` | Client-side convex 4-pt court (>= 0.5% area) + net (>= 5% length) validation, YouTube ID parser |
+| `candidateSelection.ts`, `candidateSelection.test.ts` | Candidate clip selection presets, rank/time sorting, filtering, and duration summary helpers |
 | `components/CourtCanvas.tsx` | Pointer-draggable 4-corner court + 2-point ground net Canvas over preview/thumbnail/local image |
-| `components/NewJobWizard.tsx` | 2-step upload/YouTube wizard, worker target picker (`auto`/`windows`/`gcp`/`tencent`/`local`) |
-| `components/JobList.tsx` | Status pills, fallback attempt trace, court resume action, reel/Drive/clip/poses links |
+| `components/NewJobWizard.tsx` | 2-step upload/YouTube wizard, worker target picker (`auto`/`windows`/`gcp`/`tencent`/`local`), duration-proportional clip defaults |
+| `components/CandidatePicker.tsx` | Playable candidate scene grid with recommendation badges, presets, and instant custom reel builder (`POST /api/jobs/{id}/reel`) |
+| `components/JobList.tsx` | Status pills, fallback attempt trace, court resume action, recommended/custom reels, expandable candidate picker, Drive/clip/poses links |
 
 ## Invariants
 

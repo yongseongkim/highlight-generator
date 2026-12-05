@@ -187,6 +187,46 @@ def _pose_active_threshold(activity_samples: list[dict] | None) -> float:
     return max(0.05, energies[idx])
 
 
+def _pose_tail_threshold(activity_samples: list[dict] | None) -> float:
+    """Higher pose-energy threshold distinguishing active rally play from post-rally walking."""
+    base = _pose_active_threshold(activity_samples)
+    if not activity_samples or base <= 0.0:
+        return base
+    energies = sorted(_sample_energy(s) for s in activity_samples if _sample_energy(s) > 0.0)
+    if not energies:
+        return base
+    p60 = energies[min(len(energies) - 1, int(len(energies) * 0.60))]
+    p90 = energies[min(len(energies) - 1, int(len(energies) * 0.90))]
+    return max(base, p60, 0.45 * p90)
+
+
+def _smoothed_activity(
+    activity_samples: list[dict] | None,
+    *,
+    window_s: float = 0.75,
+) -> list[tuple[float, float]]:
+    """Return time-sorted (time_s, smoothed_energy) pairs via an O(N) sliding window."""
+    if not activity_samples:
+        return []
+    pts = sorted((float(s.get("time_s", -1.0)), _sample_energy(s)) for s in activity_samples)
+    half = max(0.0, window_s) * 0.5
+    out: list[tuple[float, float]] = []
+    lo = 0
+    hi = 0
+    acc = 0.0
+    n = len(pts)
+    for t, _ in pts:
+        while hi < n and pts[hi][0] <= t + half:
+            acc += pts[hi][1]
+            hi += 1
+        while lo < hi and pts[lo][0] < t - half:
+            acc -= pts[lo][1]
+            lo += 1
+        count = hi - lo
+        out.append((t, acc / count if count > 0 else 0.0))
+    return out
+
+
 def _pose_active_ratio(
     activity_samples: list[dict] | None,
     start_s: float,
@@ -208,18 +248,30 @@ def _trim_interval_to_pose_activity(
     activity_samples: list[dict] | None,
     threshold: float,
     *,
+    tail_threshold: float | None = None,
     anchor_s: float | None = None,
-    max_internal_lull_s: float = 3.0,
+    anchor_end_s: float | None = None,
+    max_internal_lull_s: float = 1.8,
+    tail_hold_s: float = 0.55,
+    smoothed_samples: list[tuple[float, float]] | None = None,
 ) -> tuple[float, float]:
-    """Return the active play span inside [start_s, end_s] around anchor_s (unpadded)."""
-    if not activity_samples or threshold <= 0.0 or end_s <= start_s:
+    """Return the active play span inside [start_s, end_s] around anchor_s (unpadded).
+
+    Starts stay conservative (`threshold`, typically p35) to keep serve prep, while tails
+    trim backward to the last intense burst (`tail_threshold`, typically p60) to drop
+    post-rally walking and shuttle tossing without splitting mid-rally lobs.
+    """
+    if threshold <= 0.0 or end_s <= start_s:
         return start_s, end_s
-    inside = [s for s in activity_samples if start_s <= float(s.get("time_s", -1.0)) <= end_s]
-    active_times = [float(s["time_s"]) for s in inside if _sample_energy(s) >= threshold]
+    series = smoothed_samples if smoothed_samples is not None else _smoothed_activity(activity_samples)
+    if not series:
+        return start_s, end_s
+    inside = [(t, e) for t, e in series if start_s <= t <= end_s]
+    active_times = [t for t, e in inside if e >= threshold]
     if not active_times:
         return start_s, end_s
 
-    # Split active pose samples across long internal dead-time pauses (>= max_internal_lull_s)
+    # Split active pose samples across long internal dead-time pauses (> max_internal_lull_s)
     # so two separate rallies separated by walking/high-fives are not merged into one clip.
     segments: list[tuple[float, float]] = []
     seg_start = active_times[0]
@@ -231,7 +283,6 @@ def _trim_interval_to_pose_activity(
         seg_end = t
     segments.append((seg_start, seg_end))
 
-    chosen = segments[0]
     if anchor_s is not None:
         # Prefer the active pose segment containing or closest to the motion peak anchor.
         chosen = min(
@@ -243,9 +294,87 @@ def _trim_interval_to_pose_activity(
 
     trimmed_start = max(start_s, chosen[0])
     trimmed_end = min(end_s, chosen[1])
+    if tail_threshold is not None and tail_threshold > threshold:
+        intense_times = [t for t, e in inside if trimmed_start <= t <= trimmed_end and e >= tail_threshold]
+        if intense_times:
+            last_intense = intense_times[-1]
+            floor = anchor_end_s if anchor_end_s is not None else anchor_s
+            if floor is not None and trimmed_start <= floor <= trimmed_end:
+                last_intense = max(last_intense, floor)
+            trimmed_end = min(trimmed_end, last_intense + tail_hold_s)
     if trimmed_end <= trimmed_start:
         return start_s, end_s
     return trimmed_start, trimmed_end
+
+
+def _clamp_tail_to_shuttle_hits(
+    start_s: float,
+    end_s: float,
+    hits: list[dict] | None,
+    *,
+    anchor_end_s: float | None = None,
+    max_gap_after_hit_s: float = 1.2,
+    hit_tail_s: float = 0.85,
+) -> float:
+    """Trim no-hit walking tails after TrackNetV3 shuttle hits stop inside a rally."""
+    if not hits or end_s <= start_s:
+        return end_s
+    in_hits = sorted(float(h["time_s"]) for h in hits if start_s <= float(h.get("time_s", -1.0)) <= end_s)
+    if len(in_hits) < 2:
+        return end_s
+    last_hit_s = in_hits[-1]
+    if (end_s - last_hit_s) <= max_gap_after_hit_s:
+        return end_s
+    floor = start_s
+    if anchor_end_s is not None and start_s <= anchor_end_s <= end_s:
+        floor = max(floor, anchor_end_s)
+    return min(end_s, max(floor, last_hit_s + hit_tail_s))
+
+
+def _extend_marathon_context_end(
+    play_start_s: float,
+    play_end_s: float,
+    smoothed_samples: list[tuple[float, float]],
+    pose_thresh: float,
+    tail_thresh: float,
+    duration_s: float,
+    *,
+    max_marathon_s: float = 32.0,
+    max_extend_s: float = 12.0,
+    tail_hold_s: float = 0.55,
+) -> tuple[float, bool]:
+    """Extend a context_limit motion candidate while rally play clearly continues past play_end_s."""
+    if not smoothed_samples or pose_thresh <= 0.0 or tail_thresh <= 0.0:
+        return play_end_s, False
+    near_end = [e for t, e in smoothed_samples if play_end_s - 1.0 <= t <= play_end_s + 0.3]
+    if not near_end or max(near_end) < tail_thresh:
+        return play_end_s, False
+    limit = play_start_s + max_marathon_s
+    limit = min(limit, play_end_s + max_extend_s)
+    if duration_s > 0:
+        limit = min(limit, duration_s)
+    if limit <= play_end_s + 0.5:
+        return play_end_s, False
+    last_active = play_end_s
+    last_intense = play_end_s
+    for t, e in smoothed_samples:
+        if t < play_end_s:
+            continue
+        if t > limit:
+            break
+        if e >= pose_thresh:
+            if (t - last_active) > 1.2:
+                break
+            last_active = t
+        if e >= tail_thresh:
+            if (t - last_intense) > 2.2:
+                break
+            last_intense = t
+        elif (t - last_intense) > 2.2:
+            break
+    if last_intense > play_end_s + 0.5:
+        return min(limit, last_intense + tail_hold_s), True
+    return play_end_s, False
 
 
 def _merge_overlapping_units(units: list[GameUnit], *, overlap_ratio_threshold: float = 0.50) -> list[GameUnit]:
@@ -284,8 +413,8 @@ def refine_motion_units_with_shuttle(
     *,
     court_id: str = "main",
     activity_samples: list[dict] | None = None,
-    pre_s: float = 1.0,
-    post_s: float = 1.2,
+    pre_s: float = 0.65,
+    post_s: float = 0.75,
     max_clip_s: float = 24.0,
     max_expand_without_pose_s: float = 3.5,
 ) -> list[GameUnit]:
@@ -297,59 +426,109 @@ def refine_motion_units_with_shuttle(
     if not shuttle_analysis or not shuttle_analysis.get("rallies"):
         return list(units)
     rallies = sorted(shuttle_analysis["rallies"], key=lambda r: float(r["start_s"]))
+    shuttle_hits = shuttle_analysis.get("hits", [])
     pose_thresh = _pose_active_threshold(activity_samples)
+    tail_thresh = _pose_tail_threshold(activity_samples)
+    smoothed = _smoothed_activity(activity_samples) if activity_samples else []
     refined: list[GameUnit] = []
     used_rally_indices: set[int] = set()
 
     for unit in units:
         peaks = [e.time_s for e in unit.events if e.kind == "motion_peak"]
         anchor_s = peaks[0] if peaks else 0.5 * (unit.play_start_s + unit.play_end_s)
+        anchor_end_s = max(peaks) if peaks else anchor_s
         overlapping = [
             (idx, r)
             for idx, r in enumerate(rallies)
             if float(r["end_s"]) >= unit.play_start_s and float(r["start_s"]) <= unit.play_end_s
         ]
-        if not overlapping:
-            refined.append(unit)
-            continue
-
-        # Choose the single best overlapping rally (preferring the one containing anchor_s,
-        # otherwise maximum overlap) instead of blindly spanning across separate rallies.
-        best_idx, best_rally = max(
-            overlapping,
-            key=lambda item: (
-                1 if float(item[1]["start_s"]) <= anchor_s <= float(item[1]["end_s"]) else 0,
-                min(unit.play_end_s, float(item[1]["end_s"])) - max(unit.play_start_s, float(item[1]["start_s"])),
-            ),
-        )
-        used_rally_indices.add(best_idx)
-        r_start = max(0.0, float(best_rally["start_s"]))
-        r_end = min(duration_s, float(best_rally["end_s"])) if duration_s > 0 else float(best_rally["end_s"])
-
-        # Intersect/trim shuttle bounds with in-court pose activity so leading/trailing wait & high-fives are dropped.
-        if activity_samples and pose_thresh > 0.0:
-            r_start, r_end = _trim_interval_to_pose_activity(
-                r_start,
-                r_end,
-                activity_samples,
-                pose_thresh,
-                anchor_s=anchor_s,
+        shuttle_applied = False
+        if overlapping:
+            # Choose the single best overlapping rally (preferring the one containing anchor_s,
+            # otherwise maximum overlap) instead of blindly spanning across separate rallies.
+            best_idx, best_rally = max(
+                overlapping,
+                key=lambda item: (
+                    1 if float(item[1]["start_s"]) <= anchor_s <= float(item[1]["end_s"]) else 0,
+                    min(unit.play_end_s, float(item[1]["end_s"])) - max(unit.play_start_s, float(item[1]["start_s"])),
+                ),
             )
-        else:
-            # Without pose activity samples, cap blind outward expansion around the motion unit.
-            r_start = max(r_start, unit.play_start_s - max_expand_without_pose_s)
-            r_end = min(r_end, unit.play_end_s + max_expand_without_pose_s)
+            used_rally_indices.add(best_idx)
+            r_start = max(0.0, float(best_rally["start_s"]))
+            r_end = min(duration_s, float(best_rally["end_s"])) if duration_s > 0 else float(best_rally["end_s"])
 
-        if 1.0 <= (r_end - r_start) <= max_clip_s:
-            unit.play_start_s = r_start
-            unit.play_end_s = r_end
-            unit.start_s = max(0.0, r_start - pre_s)
-            unit.end_s = min(duration_s, r_end + post_s) if duration_s > 0 else r_end + post_s
-            unit.start_reason = "shuttle_rally_refined"
-            unit.end_reason = "shuttle_rally_refined"
-            unit.start_verified = False
-            unit.end_verified = False
-            unit.features["shuttle_refined_boundary"] = True
+            # Intersect/trim shuttle bounds with in-court pose activity so leading/trailing wait & walking are dropped.
+            if smoothed and pose_thresh > 0.0:
+                r_start, r_end = _trim_interval_to_pose_activity(
+                    r_start,
+                    r_end,
+                    activity_samples,
+                    pose_thresh,
+                    tail_threshold=tail_thresh,
+                    anchor_s=anchor_s,
+                    anchor_end_s=anchor_end_s,
+                    smoothed_samples=smoothed,
+                )
+            else:
+                # Without pose activity samples, cap blind outward expansion around the motion unit.
+                r_start = max(r_start, unit.play_start_s - max_expand_without_pose_s)
+                r_end = min(r_end, unit.play_end_s + max_expand_without_pose_s)
+            r_end = _clamp_tail_to_shuttle_hits(r_start, r_end, shuttle_hits, anchor_end_s=anchor_end_s)
+
+            if 1.0 <= (r_end - r_start) <= max_clip_s:
+                unit.play_start_s = r_start
+                unit.play_end_s = r_end
+                unit.start_s = max(0.0, r_start - pre_s)
+                unit.end_s = min(duration_s, r_end + post_s) if duration_s > 0 else r_end + post_s
+                unit.start_reason = "shuttle_rally_refined"
+                unit.end_reason = "shuttle_rally_refined"
+                unit.start_verified = False
+                unit.end_verified = False
+                unit.features["shuttle_refined_boundary"] = True
+                shuttle_applied = True
+
+        if not shuttle_applied:
+            # Protect 20s+ marathon rallies from premature context_limit cuts when sustained play continues,
+            # and trim trailing dead walking off unrefined motion candidates.
+            end_changed = False
+            if unit.end_reason == "context_limit" and smoothed and tail_thresh > 0.0:
+                ext_end, extended = _extend_marathon_context_end(
+                    unit.play_start_s,
+                    unit.play_end_s,
+                    smoothed,
+                    pose_thresh,
+                    tail_thresh,
+                    duration_s,
+                )
+                if extended:
+                    unit.play_end_s = ext_end
+                    unit.end_reason = "marathon_pose_continuation"
+                    unit.end_verified = False
+                    unit.features["marathon_extended"] = True
+                    end_changed = True
+            if smoothed and pose_thresh > 0.0:
+                _, trimmed_end = _trim_interval_to_pose_activity(
+                    unit.play_start_s,
+                    unit.play_end_s,
+                    activity_samples,
+                    pose_thresh,
+                    tail_threshold=tail_thresh,
+                    anchor_s=anchor_s,
+                    anchor_end_s=anchor_end_s,
+                    smoothed_samples=smoothed,
+                )
+                if trimmed_end < unit.play_end_s - 0.1:
+                    unit.play_end_s = trimmed_end
+                    end_changed = True
+            clamped_end = _clamp_tail_to_shuttle_hits(
+                unit.play_start_s, unit.play_end_s, shuttle_hits, anchor_end_s=anchor_end_s
+            )
+            if clamped_end < unit.play_end_s - 0.05:
+                unit.play_end_s = clamped_end
+                end_changed = True
+            if end_changed:
+                unit.start_s = min(unit.start_s, max(0.0, unit.play_start_s - pre_s))
+                unit.end_s = min(duration_s, unit.play_end_s + post_s) if duration_s > 0 else unit.play_end_s + post_s
         refined.append(unit)
 
     # Add strong TrackNetV3 rallies missed by pose motion (e.g. compact net/hairpin exchanges).
@@ -360,13 +539,19 @@ def refine_motion_units_with_shuttle(
             continue
         r_start = max(0.0, float(rally["start_s"]))
         r_end = min(duration_s, float(rally["end_s"])) if duration_s > 0 else float(rally["end_s"])
-        if activity_samples and pose_thresh > 0.0:
+        if smoothed and pose_thresh > 0.0:
             r_start, r_end = _trim_interval_to_pose_activity(
-                r_start, r_end, activity_samples, pose_thresh
+                r_start,
+                r_end,
+                activity_samples,
+                pose_thresh,
+                tail_threshold=tail_thresh,
+                smoothed_samples=smoothed,
             )
             ratio = _pose_active_ratio(activity_samples, r_start, r_end, pose_thresh)
             if ratio is not None and ratio < 0.25:
                 continue
+        r_end = _clamp_tail_to_shuttle_hits(r_start, r_end, shuttle_hits)
         if r_end <= r_start or (r_end - r_start) > max_clip_s:
             continue
         refined.append(

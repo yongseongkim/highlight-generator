@@ -32,7 +32,7 @@ from app.config import REPO_ROOT, Settings
 from app.db.postgres import PostgresJobRepository
 from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, UserSession, utcnow
-from app.preview import extract_preview_frame, validate_court_payload
+from app.preview import concat_clips_to_reel, extract_preview_frame, validate_court_payload
 from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
 from app.runner import build_worker_router
 from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
@@ -68,11 +68,17 @@ class CreateJobRequest(BaseModel):
 class StartJobRequest(BaseModel):
     court: dict[str, Any]
     target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
-    max_highlights: int = Field(default=5, ge=1, le=20)
-    highlight_budget: float = Field(default=120.0, gt=0, le=600)
+    max_highlights: int = Field(default=0, ge=0, le=50)
+    highlight_budget: float = Field(default=0.0, ge=0.0, le=1200.0)
+    max_candidate_clips: int = Field(default=0, ge=-1, le=120)
     motion_before: float = Field(default=12.0, gt=0, le=60)
     motion_after: float = Field(default=8.0, gt=0, le=60)
     seed_percentile: float = Field(default=95.0, ge=50.0, lt=100.0)
+
+
+class BuildCustomReelRequest(BaseModel):
+    candidate_ids: list[str] = Field(..., min_length=1, max_length=120)
+    order: str = Field(default="chronological", pattern="^(chronological|selection)$")
 
 
 class WorkerHeartbeatRequest(BaseModel):
@@ -129,6 +135,7 @@ def create_app(
     publisher: ResultPublisher | None = None,
     router: WorkerRouter | None = None,
     preview_extractor=extract_preview_frame,
+    reel_builder=concat_clips_to_reel,
     oauth_exchanger=exchange_google_code,
     run_local_in_background: bool = True,
 ) -> FastAPI:
@@ -520,6 +527,7 @@ def create_app(
             vlm_top_k=cfg.vlm_top_k,
             max_highlights=body.max_highlights,
             highlight_budget=body.highlight_budget,
+            max_candidate_clips=body.max_candidate_clips,
             motion_before=body.motion_before,
             motion_after=body.motion_after,
             seed_percentile=body.seed_percentile,
@@ -578,6 +586,40 @@ def create_app(
     def get_job(job_id: str, user: UserSession = Depends(current_user)) -> dict[str, Any]:
         job = _check_job_access(job_repo.get_job(job_id), user)
         return {"job": job.to_public_dict()}
+
+    @app.post("/api/jobs/{job_id}/reel")
+    def build_custom_reel(
+        job_id: str,
+        body: BuildCustomReelRequest,
+        user: UserSession = Depends(current_user),
+    ) -> dict[str, Any]:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if job.status != JobStatus.DONE or not job.publish_result:
+            raise HTTPException(status_code=409, detail="Custom reel creation requires a completed job")
+        try:
+            reel_entry = result_publisher.build_custom_reel(
+                job,
+                body.candidate_ids,
+                order=body.order,
+                reel_builder=reel_builder,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Custom reel creation failed: {exc}") from None
+
+        updated_result = dict(job.publish_result)
+        existing = [
+            item
+            for item in (updated_result.get("custom_reels") or [])
+            if isinstance(item, dict) and item.get("id") != reel_entry["id"]
+        ]
+        existing.insert(0, reel_entry)
+        updated_result["custom_reels"] = existing[:20]
+        updated = job_repo.update_job(job_id, publish_result=updated_result)
+        return {**reel_entry, "job": updated.to_public_dict()}
 
     @app.get("/api/jobs/{job_id}/files/{file_path:path}")
     def download_local_result(job_id: str, file_path: str, user: UserSession = Depends(current_user)) -> FileResponse:

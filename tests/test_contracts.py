@@ -16,13 +16,17 @@ import unittest
 
 from worker.contracts import (
     CLI_DETAIL_BACKENDS,
+    DEFAULT_CANDIDATE_CLIPS_PER_MINUTE,
     DEFAULT_DETAIL_BACKEND,
+    DEFAULT_RECOMMENDED_PER_MINUTE,
     DEFAULT_SPORT,
     DEFAULT_VIDEO_ENCODER,
     VIDEO_ENCODER_FFMPEG_FLAGS,
     VIDEO_ENCODERS,
     WORKER_DETAIL_BACKENDS,
     WORKER_SPORTS,
+    resolve_candidate_pool_limit,
+    resolve_recommended_limits,
     validate_vlm_pair,
 )
 from worker.dispatch import WorkerJobSpec
@@ -162,6 +166,35 @@ class BoundaryAndContractTests(unittest.TestCase):
 
         wizard_tsx = (REPO_ROOT / "frontend" / "src" / "components" / "NewJobWizard.tsx").read_text(encoding="utf-8")
         self.assertIn(f'("{DEFAULT_DETAIL_BACKEND}")', wizard_tsx)
+
+    def test_duration_proportional_recommended_and_candidate_pool_limits(self):
+        self.assertGreater(DEFAULT_CANDIDATE_CLIPS_PER_MINUTE, DEFAULT_RECOMMENDED_PER_MINUTE)
+
+        # Recommended limits scale smoothly with video duration when auto (0 / None).
+        self.assertEqual(resolve_recommended_limits(180.0), (3, 60.0))
+        self.assertEqual(resolve_recommended_limits(600.0), (5, 120.0))
+        self.assertEqual(resolve_recommended_limits(1200.0), (10, 240.0))
+        self.assertEqual(resolve_recommended_limits(1800.0), (15, 360.0))
+        self.assertEqual(resolve_recommended_limits(3600.0), (25, 600.0))
+        # Explicit overrides are preserved verbatim.
+        self.assertEqual(resolve_recommended_limits(1800.0, max_highlights=7, highlight_budget=90.0), (7, 90.0))
+        with self.assertRaises(ValueError):
+            resolve_recommended_limits(600.0, max_highlights=-1)
+        with self.assertRaises(ValueError):
+            resolve_recommended_limits(600.0, highlight_budget=-10.0)
+
+        # Candidate clip pool scales ~4 clips/min (clamped [10, 120]), never below min_required.
+        self.assertEqual(resolve_candidate_pool_limit(60.0), 10)
+        self.assertEqual(resolve_candidate_pool_limit(180.0), 12)
+        self.assertEqual(resolve_candidate_pool_limit(600.0), 40)
+        self.assertEqual(resolve_candidate_pool_limit(720.0), 48)
+        self.assertEqual(resolve_candidate_pool_limit(1200.0), 80)
+        self.assertEqual(resolve_candidate_pool_limit(2400.0), 120)
+        self.assertEqual(resolve_candidate_pool_limit(600.0, max_candidate_clips=25), 25)
+        self.assertEqual(resolve_candidate_pool_limit(600.0, max_candidate_clips=4, min_required=6), 6)
+        self.assertEqual(resolve_candidate_pool_limit(600.0, max_candidate_clips=-1, min_required=5), 5)
+        with self.assertRaises(ValueError):
+            resolve_candidate_pool_limit(600.0, max_candidate_clips=-2)
 
 
 if __name__ == "__main__":
