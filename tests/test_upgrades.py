@@ -1174,7 +1174,8 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
             self.assertEqual(len(plain_report["selected_units"]), 1)
             self.assertIsNone(plain_report["debug_reel"])
             self.assertNotIn("debug_clip", plain_report["selected_units"][0])
-            self.assertEqual(list(out_plain.glob("*_debug.mp4")), [])
+            self.assertEqual(list(out_plain.rglob("*_debug.mp4")), [])
+            self.assertEqual(list(out_plain.rglob("*.concat.txt")), [])
 
             # 3) Opt-in --debug-overlay renders decodable debug clip + debug reel and links review.html.
             out_dbg = root / "out_dbg"
@@ -1287,6 +1288,210 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
             min_report = json.loads((out_min / "match_plays.json").read_text())
             self.assertEqual(len(min_report["selected_units"]), 2)
             self.assertEqual(len(min_report["candidate_clips"]), 2)
+            self.assertEqual(min_report["candidate_clips"][0]["id"], "c001")
+            self.assertIn("_clip001_", min_report["candidate_clips"][0]["clip"])
+
+    def test_local_dispatcher_parity_for_tracknetv3_auto_discovery_and_none_opt_out(self):
+        from worker.dispatch import LocalWorkerDispatcher
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "yolo11s-pose.pt").write_bytes(b"pose")
+            (models_dir / "sam3.pt").write_bytes(b"sam")
+            tracknet = models_dir / "tracknetv3.pt"
+            tracknet.write_bytes(b"tracknet")
+            video = root / "match.mp4"
+            video.write_bytes(b"video")
+
+            def run_and_capture(spec: WorkerJobSpec) -> list[list[str]]:
+                cmds: list[list[str]] = []
+
+                def fake_runner(cmd: list[str]) -> None:
+                    cmds.append(list(cmd))
+                    out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                    if cmd[2] == "worker.highlight.detect":
+                        (out_dir / "match_poses.npz").write_bytes(b"npz")
+                        (out_dir / "match_highlights.json").write_text("{}")
+                    elif cmd[2] == "worker.highlight.plays":
+                        (out_dir / "match_plays.json").write_text(json.dumps({"selected_units": [], "reel": None}))
+                        (out_dir / "review.html").write_text("<html></html>")
+
+                dispatcher = LocalWorkerDispatcher(
+                    device="mps", models_dir=models_dir, command_runner=fake_runner, verify_checkpoints=True
+                )
+                dispatcher.submit(spec)
+                return cmds
+
+            # 1) Unset shuttle_model auto-discovers models/tracknetv3.pt just like remote parse_config().
+            spec_auto = WorkerJobSpec(
+                job_id="local-auto-shuttle",
+                court_config=VALID_COURT,
+                input_file=video,
+                output_tar=root / "auto.tar",
+            )
+            auto_cmds = run_and_capture(spec_auto)
+            detect_cmd = next(c for c in auto_cmds if c[2] == "worker.highlight.detect")
+            self.assertIn("--shuttle-model", detect_cmd)
+            self.assertIn(str(tracknet), detect_cmd)
+
+            # 2) Explicit shuttle_model="none" disables TrackNetV3 cleanly without FileNotFoundError.
+            spec_none = WorkerJobSpec(
+                job_id="local-no-shuttle",
+                court_config=VALID_COURT,
+                input_file=video,
+                output_tar=root / "none.tar",
+                shuttle_model="none",
+            )
+            none_cmds = run_and_capture(spec_none)
+            detect_none = next(c for c in none_cmds if c[2] == "worker.highlight.detect")
+            self.assertNotIn("--shuttle-model", detect_none)
+
+            # 3) WorkerJobSpec rejects invalid negative limits at dispatch boundary.
+            for bad_kwargs in (
+                {"max_highlights": -1},
+                {"highlight_budget": -5.0},
+                {"max_candidate_clips": -2},
+            ):
+                with self.assertRaises(ValueError):
+                    WorkerJobSpec(
+                        job_id="bad-limits",
+                        court_config=VALID_COURT,
+                        input_file=video,
+                        output_tar=root / "bad.tar",
+                        **bad_kwargs,
+                    )
+
+    def test_pose_only_tail_trim_and_marathon_extension_run_without_shuttle_rallies(self):
+        # 60s match: rally 1 at [5..15s] with 5s walking tail [15..20s];
+        # marathon rally 2 at [25..52s] initially cut at 45s by context_limit.
+        samples = []
+        for i in range(600):
+            t = i * 0.1
+            if 5.0 <= t <= 15.0 or 25.0 <= t <= 51.0:
+                energy = 0.85
+            elif 15.0 < t <= 20.0:
+                energy = 0.18  # low walking tail
+            else:
+                energy = 0.02
+            samples.append({"time_s": t, "energy": energy})
+
+        u_tail = GameUnit(
+            "badminton", "motion_candidate", 5.0, 20.0, 4.0, 21.0,
+            "local_motion_lull", "local_motion_lull", False, False, "main",
+            [SportEvent(10.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.8},
+        )
+        u_marathon = GameUnit(
+            "badminton", "motion_candidate", 25.0, 45.0, 24.0, 46.0,
+            "local_motion_lull", "context_limit", False, False, "main",
+            [SportEvent(35.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.85},
+        )
+
+        # Even with shuttle_analysis=None (TrackNetV3 disabled), tail trim & marathon extension still run!
+        refined = refine_motion_units_with_shuttle(
+            [u_tail, u_marathon],
+            None,
+            duration_s=60.0,
+            activity_samples=samples,
+            pre_s=0.65,
+            post_s=0.75,
+        )
+        self.assertLessEqual(refined[0].play_end_s, 16.0)
+        self.assertAlmostEqual(refined[0].start_s, refined[0].play_start_s - 0.65, places=2)
+        self.assertGreaterEqual(refined[1].play_end_s, 50.0)
+        self.assertTrue(refined[1].features.get("marathon_extended"))
+        self.assertEqual(refined[1].end_reason, "marathon_pose_continuation")
+
+        # When shuttle hits exist ONLY early in a marathon rally (missed late hits), extension must not be undone.
+        u_marathon2 = GameUnit(
+            "badminton", "motion_candidate", 25.0, 45.0, 24.0, 46.0,
+            "local_motion_lull", "context_limit", False, False, "main",
+            [SportEvent(35.0, "motion_peak", "main", data={"energy": 0.9})],
+            features={"motion_seed_score": 0.85},
+        )
+        shuttle_early_hits = {
+            "rallies": [],
+            "hits": [{"time_s": 28.0}, {"time_s": 33.0}, {"time_s": 37.0}],
+        }
+        refined2 = refine_motion_units_with_shuttle(
+            [u_marathon2],
+            shuttle_early_hits,
+            duration_s=60.0,
+            activity_samples=samples,
+            pre_s=0.65,
+            post_s=0.75,
+        )
+        self.assertGreaterEqual(refined2[0].play_end_s, 50.0)
+        self.assertTrue(refined2[0].features.get("marathon_extended"))
+
+    def test_debug_overlay_passes_score_rank_not_chronological_seq_and_packaging_rejects_traversal(self):
+        import cv2
+        from worker.highlight import plays as plays_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "match.mp4"
+            width, height, fps, n_frames = 160, 120, 15.0, 180  # 12s
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            for _ in range(n_frames):
+                writer.write(np.full((height, width, 3), 50, dtype=np.uint8))
+            writer.release()
+
+            # Rally 1 (short 1.5s) vs Rally 2 (long 5.0s -> higher score, rank #1!)
+            events_path = root / "events.json"
+            events_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "sport": "badminton",
+                "events": [
+                    {"time_s": 1.0, "kind": "serve", "verified": True},
+                    {"time_s": 2.5, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 4.0, "kind": "serve", "verified": True},
+                    {"time_s": 9.0, "kind": "shuttle_landed", "verified": True},
+                ],
+            }))
+
+            recorded_ranks: list[int] = []
+            orig_render = plays_mod.DebugOverlayRenderer.render_unit
+
+            def spy_render(self_renderer, unit, destination, *, rank):
+                recorded_ranks.append(rank)
+                return orig_render(self_renderer, unit, destination, rank=rank)
+
+            out_dir = root / "plays"
+            # Select BOTH rallies so chronological index of Rally 1 is rec_seq=1 while its score rank is #2!
+            with patch.object(plays_mod.DebugOverlayRenderer, "render_unit", new=spy_render):
+                plays_mod.main([
+                    str(video), "--sport", "badminton", "--events", str(events_path),
+                    "--no-audio", "--max-highlights", "2", "--highlight-budget", "60",
+                    "--out-dir", str(out_dir), "--reel", "--debug-overlay",
+                ])
+            report = json.loads((out_dir / "match_plays.json").read_text())
+            expected_ranks = [u["rank"] for u in report["selected_units"]]
+            self.assertEqual(expected_ranks, [2, 1])
+            self.assertEqual(recorded_ranks, [2, 1])
+            self.assertEqual(list(out_dir.rglob("*.concat.txt")), [])
+
+            # collect_output_files must reject path-traversal clip entries in plays.json.
+            bad_plays = root / "bad_plays"
+            bad_plays.mkdir()
+            (bad_plays / "review.html").write_text("<html></html>")
+            (bad_plays / "match_plays.json").write_text(json.dumps({
+                "selected_units": [{"id": "c001", "clip": "../escape.mp4"}],
+                "reel": None,
+            }))
+            detect_dir = root / "detect"
+            detect_dir.mkdir()
+            (detect_dir / "match_poses.npz").write_bytes(b"npz")
+            (detect_dir / "match_highlights.json").write_text("{}")
+            court_path = root / "court.json"
+            court_path.write_text(json.dumps(VALID_COURT))
+            with self.assertRaises(ValueError):
+                collect_output_files(
+                    video_stem="match", court_path=court_path, detect_dir=detect_dir, plays_dir=bad_plays
+                )
 
 
 

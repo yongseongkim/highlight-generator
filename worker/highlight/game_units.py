@@ -423,10 +423,10 @@ def refine_motion_units_with_shuttle(
     Boundary verification remains strictly False (`boundary_status="estimated"`);
     TrackNetV3 observations never claim official serve/ground-contact verification.
     """
-    if not shuttle_analysis or not shuttle_analysis.get("rallies"):
+    rallies = sorted(shuttle_analysis.get("rallies", []), key=lambda r: float(r["start_s"])) if shuttle_analysis else []
+    shuttle_hits = shuttle_analysis.get("hits", []) if shuttle_analysis else []
+    if not rallies and not shuttle_hits and not activity_samples:
         return list(units)
-    rallies = sorted(shuttle_analysis["rallies"], key=lambda r: float(r["start_s"]))
-    shuttle_hits = shuttle_analysis.get("hits", [])
     pose_thresh = _pose_active_threshold(activity_samples)
     tail_thresh = _pose_tail_threshold(activity_samples)
     smoothed = _smoothed_activity(activity_samples) if activity_samples else []
@@ -490,7 +490,9 @@ def refine_motion_units_with_shuttle(
         if not shuttle_applied:
             # Protect 20s+ marathon rallies from premature context_limit cuts when sustained play continues,
             # and trim trailing dead walking off unrefined motion candidates.
-            end_changed = False
+            orig_play_end_s = unit.play_end_s
+            orig_end_reason = unit.end_reason
+            marathon_extended = False
             if unit.end_reason == "context_limit" and smoothed and tail_thresh > 0.0:
                 ext_end, extended = _extend_marathon_context_end(
                     unit.play_start_s,
@@ -505,7 +507,7 @@ def refine_motion_units_with_shuttle(
                     unit.end_reason = "marathon_pose_continuation"
                     unit.end_verified = False
                     unit.features["marathon_extended"] = True
-                    end_changed = True
+                    marathon_extended = True
             if smoothed and pose_thresh > 0.0:
                 _, trimmed_end = _trim_interval_to_pose_activity(
                     unit.play_start_s,
@@ -514,21 +516,35 @@ def refine_motion_units_with_shuttle(
                     pose_thresh,
                     tail_threshold=tail_thresh,
                     anchor_s=anchor_s,
-                    anchor_end_s=anchor_end_s,
+                    anchor_end_s=max(anchor_end_s, unit.play_end_s if marathon_extended else anchor_end_s),
                     smoothed_samples=smoothed,
                 )
                 if trimmed_end < unit.play_end_s - 0.1:
                     unit.play_end_s = trimmed_end
-                    end_changed = True
-            clamped_end = _clamp_tail_to_shuttle_hits(
-                unit.play_start_s, unit.play_end_s, shuttle_hits, anchor_end_s=anchor_end_s
+                    if not marathon_extended or unit.play_end_s <= orig_play_end_s + 0.1:
+                        unit.end_reason = "pose_tail_trimmed"
+                        unit.features.pop("marathon_extended", None)
+                        marathon_extended = False
+            # Avoid letting missed TrackNetV3 hits in the late extension undo a pose-verified marathon continuation.
+            has_extension_hit = (
+                marathon_extended
+                and any(orig_play_end_s < float(h.get("time_s", -1.0)) <= unit.play_end_s for h in shuttle_hits)
             )
-            if clamped_end < unit.play_end_s - 0.05:
-                unit.play_end_s = clamped_end
-                end_changed = True
-            if end_changed:
-                unit.start_s = min(unit.start_s, max(0.0, unit.play_start_s - pre_s))
-                unit.end_s = min(duration_s, unit.play_end_s + post_s) if duration_s > 0 else unit.play_end_s + post_s
+            if not marathon_extended or has_extension_hit:
+                clamped_end = _clamp_tail_to_shuttle_hits(
+                    unit.play_start_s, unit.play_end_s, shuttle_hits, anchor_end_s=anchor_end_s
+                )
+                if clamped_end < unit.play_end_s - 0.05:
+                    unit.play_end_s = clamped_end
+                    if not marathon_extended or unit.play_end_s <= orig_play_end_s + 0.1:
+                        unit.end_reason = "shuttle_hit_tail_clamped"
+                        unit.features.pop("marathon_extended", None)
+                        marathon_extended = False
+            if marathon_extended and unit.play_end_s <= orig_play_end_s + 0.1:
+                unit.end_reason = orig_end_reason
+                unit.features.pop("marathon_extended", None)
+            unit.start_s = max(0.0, unit.play_start_s - pre_s)
+            unit.end_s = min(duration_s, unit.play_end_s + post_s) if duration_s > 0 else unit.play_end_s + post_s
         refined.append(unit)
 
     # Add strong TrackNetV3 rallies missed by pose motion (e.g. compact net/hairpin exchanges).

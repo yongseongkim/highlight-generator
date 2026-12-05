@@ -195,7 +195,7 @@ def collect_output_files(
         start_s = float(unit.get("start_s", 0.0))
         end_s = float(unit.get("end_s", 0.0))
         candidate_clips_meta.append({
-            "id": str(unit.get("id") or f"c{idx:02d}"),
+            "id": str(unit.get("id") or f"c{idx:03d}"),
             "rank": int(unit.get("rank", idx)),
             "recommended": recommended,
             "path": clip_arc,

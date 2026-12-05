@@ -11,6 +11,7 @@ import bisect
 import math
 from pathlib import Path
 import subprocess
+import tempfile
 
 import cv2
 import numpy as np
@@ -263,7 +264,12 @@ class DebugOverlayRenderer:
         if recent and abs(t - float(recent[-1]["time_s"])) <= 0.08:
             lx = int(round(float(recent[-1]["x"]) * self.sx))
             ly = int(round(float(recent[-1]["y"]) * self.sy))
-            cv2.circle(canvas, (lx, ly), 8, SHUTTLE_OBSERVED_COLOR, 2, cv2.LINE_AA)
+            ring_color = (
+                SHUTTLE_INTERP_COLOR
+                if recent[-1].get("observation_kind") == "interpolated"
+                else SHUTTLE_OBSERVED_COLOR
+            )
+            cv2.circle(canvas, (lx, ly), 8, ring_color, 2, cv2.LINE_AA)
 
         h_lo = bisect.bisect_left(self.shuttle_hit_times, t - 0.35)
         h_hi = bisect.bisect_right(self.shuttle_hit_times, t + 0.05)
@@ -412,7 +418,7 @@ class DebugOverlayRenderer:
         cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (160, 175, 195), 1)
 
         info_x = bar_x + bar_w + max(6, int(round(12 * scale)))
-        energy_label = f"E={raw_e:.2f} (avg {sm_e:.2f}) | p35={self.pose_thresh:.2f} p60={self.tail_thresh:.2f}"
+        energy_label = f"E={raw_e:.2f} (avg {sm_e:.2f}) | p35={self.pose_thresh:.2f} tail={self.tail_thresh:.2f}"
         cv2.putText(
             canvas, energy_label, (info_x, by + int(round(20 * scale))),
             cv2.FONT_HERSHEY_SIMPLEX, 0.47 * scale, (220, 230, 240), 1, cv2.LINE_AA,
@@ -475,15 +481,24 @@ class DebugOverlayRenderer:
         if not cap.isOpened():
             cap.release()
             raise RuntimeError(f"Cannot open source video for debug clip: {self.video}")
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Drain FFmpeg stderr into a temporary file instead of a bounded OS pipe so writing
+        # raw 720p frames to stdin can never deadlock when FFmpeg emits >64 KB of warnings.
+        stderr_file = tempfile.TemporaryFile()
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
         stderr_bytes = b""
+        frames_written = 0
         try:
             start_frame = max(0, int(math.floor(unit.start_s * self.src_fps)) - 2)
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
             cur_idx = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES)))
+            if start_frame > 0 and cur_idx == 0:
+                pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                cur_idx = int(round((pos_ms / 1000.0) * self.src_fps)) if pos_ms > 0 else start_frame
             if cur_idx > int(round(unit.start_s * self.src_fps)):
                 cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, unit.start_s - 0.1) * 1000.0)
                 cur_idx = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES)))
+                if start_frame > 0 and cur_idx == 0:
+                    cur_idx = start_frame
 
             last_frame: np.ndarray | None = None
             last_idx = -1
@@ -525,6 +540,7 @@ class DebugOverlayRenderer:
                 )
                 try:
                     proc.stdin.write(canvas.tobytes())
+                    frames_written += 1
                 except BrokenPipeError:
                     break
         finally:
@@ -534,10 +550,12 @@ class DebugOverlayRenderer:
                     proc.stdin.close()
                 except OSError:
                     pass
-            if proc.stderr is not None:
-                stderr_bytes = proc.stderr.read()
-                proc.stderr.close()
             returncode = proc.wait()
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read()
+            stderr_file.close()
+        if frames_written == 0:
+            raise RuntimeError(f"Decoded 0 source frames for debug overlay clip {destination.name}")
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, cmd, stderr=stderr_bytes.decode("utf-8", errors="replace"))
 
