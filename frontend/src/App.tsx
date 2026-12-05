@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, fetchJobs, fetchMe, fetchWorkers, logout } from "./api";
 import { JobList } from "./components/JobList";
 import { NewJobWizard } from "./components/NewJobWizard";
@@ -13,10 +13,13 @@ export default function App() {
   const [workers, setWorkers] = useState<WorkersResponse | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [resumeJob, setResumeJob] = useState<JobRecord | null>(null);
+  const jobSyncSeqRef = useRef(0);
 
   const loadJobs = useCallback(async () => {
+    const seq = ++jobSyncSeqRef.current;
     try {
       const list = await fetchJobs();
+      if (seq !== jobSyncSeqRef.current) return;
       setJobs(list);
     } catch {
       // keep previous list during transient network blips
@@ -78,6 +81,7 @@ export default function App() {
   }, [authState, hasActiveJobs, loadJobs, loadWorkers]);
 
   function handleJobUpdated(updated: JobRecord) {
+    jobSyncSeqRef.current += 1;
     setJobs((prev) => {
       const exists = prev.some((j) => j.id === updated.id);
       if (!exists) return [updated, ...prev];

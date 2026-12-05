@@ -9,7 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
-from typing import Any
+from typing import Annotated, Any
 import uuid
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
@@ -32,7 +32,7 @@ from app.config import REPO_ROOT, Settings
 from app.db.postgres import PostgresJobRepository
 from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, UserSession, utcnow
-from app.preview import concat_clips_to_reel, extract_preview_frame, validate_court_payload
+from app.preview import FfmpegUnavailableError, concat_clips_to_reel, extract_preview_frame, validate_court_payload
 from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
 from app.runner import build_worker_router
 from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
@@ -42,7 +42,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from worker.contracts import (  # noqa: E402
     DEFAULT_DETAIL_BACKEND,
+    DEFAULT_HIGHLIGHT_BUDGET_S,
+    DEFAULT_MAX_CANDIDATE_CLIPS,
+    DEFAULT_MAX_HIGHLIGHTS,
     DEFAULT_SPORT,
+    MAX_CANDIDATE_CLIPS,
     WORKER_DETAIL_BACKENDS,
     WORKER_SPORTS,
 )
@@ -68,16 +72,18 @@ class CreateJobRequest(BaseModel):
 class StartJobRequest(BaseModel):
     court: dict[str, Any]
     target: str | None = Field(default=None, pattern="^(auto|local|windows|gcp|tencent)$")
-    max_highlights: int = Field(default=0, ge=0, le=50)
-    highlight_budget: float = Field(default=0.0, ge=0.0, le=1200.0)
-    max_candidate_clips: int = Field(default=0, ge=-1, le=120)
+    max_highlights: int = Field(default=DEFAULT_MAX_HIGHLIGHTS, ge=0, le=50)
+    highlight_budget: float = Field(default=DEFAULT_HIGHLIGHT_BUDGET_S, ge=0.0, le=1200.0)
+    max_candidate_clips: int = Field(default=DEFAULT_MAX_CANDIDATE_CLIPS, ge=-1, le=MAX_CANDIDATE_CLIPS)
     motion_before: float = Field(default=12.0, gt=0, le=60)
     motion_after: float = Field(default=8.0, gt=0, le=60)
     seed_percentile: float = Field(default=95.0, ge=50.0, lt=100.0)
 
 
 class BuildCustomReelRequest(BaseModel):
-    candidate_ids: list[str] = Field(..., min_length=1, max_length=120)
+    candidate_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        ..., min_length=1, max_length=MAX_CANDIDATE_CLIPS
+    )
     order: str = Field(default="chronological", pattern="^(chronological|selection)$")
 
 
@@ -605,20 +611,15 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except FfmpegUnavailableError:
+            raise HTTPException(status_code=503, detail="Video stitching service is unavailable on this server") from None
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Published candidate clip file not found") from None
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Custom reel creation failed: {exc}") from None
+            safe_err = redact_text_urls(type(exc).__name__)
+            raise HTTPException(status_code=500, detail=f"Custom reel creation failed ({safe_err})") from None
 
-        updated_result = dict(job.publish_result)
-        existing = [
-            item
-            for item in (updated_result.get("custom_reels") or [])
-            if isinstance(item, dict) and item.get("id") != reel_entry["id"]
-        ]
-        existing.insert(0, reel_entry)
-        updated_result["custom_reels"] = existing[:20]
-        updated = job_repo.update_job(job_id, publish_result=updated_result)
+        updated = job_repo.upsert_custom_reel(job_id, reel_entry, max_items=20)
         return {**reel_entry, "job": updated.to_public_dict()}
 
     @app.get("/api/jobs/{job_id}/files/{file_path:path}")

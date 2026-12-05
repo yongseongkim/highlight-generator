@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, TextIO
 
@@ -227,10 +228,25 @@ def _reel(clips: list[Path], destination: Path) -> None:
     """A small H.264/AAC review reel, compatible with ordinary video players."""
     if not clips:
         return
-    listing = destination.with_suffix(".concat.txt")
-    listing.write_text("".join("file '" + str(clip.resolve()).replace("'", "'\\''") + "'\n" for clip in clips))
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                    "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(destination)], check=True)
+    lines: list[str] = []
+    for clip in clips:
+        resolved = str(clip.resolve())
+        if "\n" in resolved or "\r" in resolved:
+            raise ValueError(f"Unsupported control character in clip path: {resolved!r}")
+        lines.append("file '" + resolved.replace("'", "'\\''") + "'\n")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".concat.txt", delete=False) as handle:
+        handle.write("".join(lines))
+        listing = Path(handle.name)
+    try:
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(destination),
+            ],
+            check=True,
+        )
+    finally:
+        listing.unlink(missing_ok=True)
 
 
 def _review(path: Path, result: dict) -> None:

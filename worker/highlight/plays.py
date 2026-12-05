@@ -344,7 +344,7 @@ def main(argv: list[str] | None = None) -> None:
         events, threshold = find_seeds(samples, args.court_id, args.seed_percentile)
         units = expand_seeds(samples, events, duration, args.sport, args.court_id,
                              before_s=args.motion_before, after_s=args.motion_after)
-        if shuttle_analysis is not None and args.sport == "badminton":
+        if args.sport == "badminton" and (shuttle_analysis is not None or samples):
             units = refine_motion_units_with_shuttle(
                 units,
                 shuttle_analysis,
@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> None:
                 pre_s=args.pre_seconds,
                 post_s=args.post_seconds,
             )
-            diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", []))
+            diagnostics["shuttle_rallies_available"] = len(shuttle_analysis.get("rallies", [])) if shuttle_analysis else 0
             diagnostics["clip_pre_seconds"] = args.pre_seconds
             diagnostics["clip_post_seconds"] = args.post_seconds
         diagnostics.update(seed_threshold=threshold, seed_count=len(events), context_candidates=len(units))
@@ -372,9 +372,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.motion_seeds:
         pass  # Motion contexts remain separate from event-defined rallies/scores.
     elif args.sport == "badminton":
-        units = badminton_units(events, duration, args.court_id, allow_activity_estimates=args.estimate_from_poses)
+        units = badminton_units(
+            events,
+            duration,
+            args.court_id,
+            pre_s=args.pre_seconds,
+            post_s=args.post_seconds,
+            allow_activity_estimates=args.estimate_from_poses,
+        )
     else:
-        units = scoring_units(events, args.sport, duration, args.court_id)
+        units = scoring_units(events, args.sport, duration, args.court_id, post_s=args.post_seconds)
     timings["unit_detection_s"] = time.perf_counter() - t0
     # Pose patterns, shuttle physics, and audio peaks are auxiliary ranking signals;
     # they cannot verify an official boundary or manufacture a basketball/football goal.
@@ -419,7 +426,10 @@ def main(argv: list[str] | None = None) -> None:
         budget_s=eff_budget_s,
         verified_only=args.verified_only,
     )
-    ranked_all = sorted(candidates_for_selection, key=lambda u: (-u.ranking_score, u.play_start_s))
+    eligible_for_ranking = [
+        u for u in candidates_for_selection if not args.verified_only or u.boundary_status == "verified"
+    ]
+    ranked_all = sorted(eligible_for_ranking, key=lambda u: (-u.ranking_score, u.play_start_s))
     rank_map = {id(u): rank for rank, u in enumerate(ranked_all, 1)}
     selected_ids = {id(u) for u in selected}
     pool_limit = resolve_candidate_pool_limit(
@@ -471,29 +481,27 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
     debug_elapsed = 0.0
-    rec_seq = 0
     for i, unit in enumerate(exported_pool, 1):
         is_recommended = id(unit) in selected_ids
         rank = rank_map.get(id(unit), i)
         window = {
             **asdict(unit),
-            "id": f"c{i:02d}",
+            "id": f"c{i:03d}",
             "rank": rank,
             "recommended": is_recommended,
             "boundary_status": unit.boundary_status,
         }
         if exporter is not None:
-            clip = clips_dir / f"{args.video.stem}_clip{i:02d}_{unit.unit_type}.mp4"
+            clip = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}.mp4"
             exporter.cut_clip(args.video, unit.start_s, unit.end_s, clip)
             window["clip"] = f"clips/{clip.name}"
             if is_recommended:
                 clips.append(clip)
         if is_recommended:
-            rec_seq += 1
             if debug_renderer is not None:
                 t_dbg = time.perf_counter()
-                debug_clip = clips_dir / f"{args.video.stem}_clip{i:02d}_{unit.unit_type}_debug.mp4"
-                debug_renderer.render_unit(unit, debug_clip, rank=rec_seq)
+                debug_clip = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}_debug.mp4"
+                debug_renderer.render_unit(unit, debug_clip, rank=rank)
                 window["debug_clip"] = f"clips/{debug_clip.name}"
                 debug_clips.append(debug_clip)
                 debug_elapsed += time.perf_counter() - t_dbg

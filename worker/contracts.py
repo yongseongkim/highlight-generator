@@ -22,6 +22,10 @@ VIDEO_ENCODER_FFMPEG_FLAGS: dict[str, tuple[str, ...]] = {
 
 # Duration-proportional clip selection defaults (badminton averages ~3.5-4.5 rallies/min).
 # 0 means auto-scale by video duration; explicit positive integers override directly.
+DEFAULT_MAX_HIGHLIGHTS = 0
+DEFAULT_HIGHLIGHT_BUDGET_S = 0.0
+DEFAULT_MAX_CANDIDATE_CLIPS = 0
+
 DEFAULT_RECOMMENDED_PER_MINUTE = 0.5
 MIN_RECOMMENDED_CLIPS = 3
 MAX_RECOMMENDED_CLIPS = 25
