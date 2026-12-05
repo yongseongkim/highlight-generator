@@ -25,6 +25,33 @@ _SAFE_FOLDER_CHARS = re.compile(r"[^A-Za-z0-9가-힣._ -]+")
 ReelBuilder = Callable[[list[Path], Path], Path]
 
 
+def _resolve_contained_path(root_dir: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `root_dir`, rejecting absolute paths and `..` escapes."""
+    raw = Path(rel_path)
+    if raw.is_absolute() or ".." in raw.parts:
+        raise ValueError(f"Unsafe manifest path: {rel_path!r}")
+    root_resolved = root_dir.resolve()
+    candidate = (root_resolved / raw).resolve()
+    if not candidate.is_relative_to(root_resolved):
+        raise ValueError(f"Manifest path escapes extraction root: {rel_path!r}")
+    return candidate
+
+
+def _find_existing_custom_reel(job: JobRecord, digest: str) -> dict[str, Any] | None:
+    result = job.publish_result or {}
+    for item in result.get("custom_reels") or []:
+        if isinstance(item, dict) and item.get("id") == digest and item.get("reel_url"):
+            return dict(item)
+    return None
+
+
+def _candidate_sort_time(cand: dict[str, Any]) -> float:
+    raw = cand.get("play_start_s")
+    if raw is None:
+        raw = cand.get("start_s")
+    return float(raw) if raw is not None else 0.0
+
+
 def _resolve_selected_candidates(
     job: JobRecord,
     candidate_ids: list[str],
@@ -54,7 +81,7 @@ def _resolve_selected_candidates(
     if missing:
         raise ValueError(f"Unknown candidate clip id(s): {', '.join(missing)}")
     if order == "chronological":
-        chosen.sort(key=lambda c: (float(c.get("play_start_s", c.get("start_s", 0.0))), str(c.get("id"))))
+        chosen.sort(key=lambda c: (_candidate_sort_time(c), str(c.get("id"))))
     ordered_ids = [str(c["id"]) for c in chosen]
     digest = hashlib.sha256(f"{order}:{','.join(ordered_ids)}".encode("utf-8")).hexdigest()[:10]
     return chosen, digest
@@ -164,11 +191,16 @@ class LocalFolderPublisher:
         candidates = []
         for item in _manifest_candidates_fallback(manifest):
             rel = str(item["path"])
+            if not _resolve_contained_path(target_dir, rel).is_file():
+                continue
             debug_rel = item.get("debug_path")
+            debug_url = None
+            if debug_rel and _resolve_contained_path(target_dir, str(debug_rel)).is_file():
+                debug_url = f"{base}/{debug_rel}"
             candidates.append({
                 **item,
                 "clip_url": f"{base}/{rel}",
-                "debug_clip_url": f"{base}/{debug_rel}" if debug_rel else None,
+                "debug_clip_url": debug_url,
             })
         publish_result = {
             "mode": self.mode,
@@ -194,11 +226,14 @@ class LocalFolderPublisher:
         reel_builder: ReelBuilder = concat_clips_to_reel,
     ) -> dict[str, Any]:
         chosen, digest = _resolve_selected_candidates(job, candidate_ids, order=order)
-        clip_paths = [self.resolve_published_file(job.id, str(c["path"])) for c in chosen]
         out_rel = f"plays/custom_reel_{digest}.mp4"
         out_mp4 = (self.published_dir / job.id / out_rel).resolve()
         if not out_mp4.is_relative_to((self.published_dir / job.id).resolve()):
             raise ValueError("Invalid custom reel output path")
+        existing = _find_existing_custom_reel(job, digest)
+        if existing is not None and out_mp4.is_file() and out_mp4.stat().st_size > 0:
+            return existing
+        clip_paths = [self.resolve_published_file(job.id, str(c["path"])) for c in chosen]
         reel_builder(clip_paths, out_mp4)
         base = f"{self.public_base_url}/api/jobs/{job.id}/files"
         return {
@@ -301,14 +336,18 @@ class GoogleDrivePublisher:
         return file_id, file_url
 
     def _download_file(self, client: httpx.Client, token: str, file_id: str, dest: Path) -> Path:
-        resp = client.get(
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with client.stream(
+            "GET",
             f"{DRIVE_FILES_URL}/{file_id}?alt=media",
             headers={"Authorization": f"Bearer {token}"},
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"Google Drive download failed for {file_id} (HTTP {resp.status_code})")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(resp.content)
+        ) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"Google Drive download failed for {file_id} (HTTP {resp.status_code})")
+            with dest.open("wb") as handle:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    if chunk:
+                        handle.write(chunk)
         return dest
 
     def _grant_reader_permission(self, client: httpx.Client, token: str, folder_id: str, email: str) -> None:
@@ -334,7 +373,13 @@ class GoogleDrivePublisher:
         upload_paths: list[str] = ["worker_manifest.json"]
         for entry in manifest.get("files", []):
             upload_paths.append(str(entry["path"]))
-        has_clips_subdir = any(p.startswith("plays/clips/") for p in upload_paths)
+        # Validate every manifest path stays inside extract_dir BEFORE creating any Drive folder or upload.
+        resolved_uploads: list[tuple[str, Path]] = []
+        for rel_path in upload_paths:
+            local_file = _resolve_contained_path(extract_dir, rel_path)
+            if local_file.is_file():
+                resolved_uploads.append((rel_path, local_file))
+        has_clips_subdir = any(p.startswith("plays/clips/") for p, _ in resolved_uploads)
 
         close_client = self._http_client is None
         client = self._http_client or httpx.Client(timeout=300.0)
@@ -348,13 +393,11 @@ class GoogleDrivePublisher:
             if has_clips_subdir:
                 clips_folder_id, clips_folder_url = self._create_folder(client, token, "clips", folder_id)
 
-            for rel_path in upload_paths:
-                local_file = extract_dir / rel_path
-                if local_file.is_file():
-                    target_parent = clips_folder_id if (clips_folder_id and rel_path.startswith("plays/clips/")) else folder_id
-                    file_id, web_link = self._upload_file(client, token, local_file, target_parent)
-                    uploaded_urls[rel_path] = web_link
-                    uploaded_ids[rel_path] = file_id
+            for rel_path, local_file in resolved_uploads:
+                target_parent = clips_folder_id if (clips_folder_id and rel_path.startswith("plays/clips/")) else folder_id
+                file_id, web_link = self._upload_file(client, token, local_file, target_parent)
+                uploaded_urls[rel_path] = web_link
+                uploaded_ids[rel_path] = file_id
 
             requester = job.requester_email.strip().lower()
             shared_with = [self.owner_email]
@@ -407,6 +450,9 @@ class GoogleDrivePublisher:
         reel_builder: ReelBuilder = concat_clips_to_reel,
     ) -> dict[str, Any]:
         chosen, digest = _resolve_selected_candidates(job, candidate_ids, order=order)
+        existing = _find_existing_custom_reel(job, digest)
+        if existing is not None and existing.get("file_id"):
+            return existing
         result = job.publish_result or {}
         folder_id = result.get("folder_id")
         if not folder_id:
@@ -423,7 +469,8 @@ class GoogleDrivePublisher:
                 tmp_dir = Path(td)
                 local_clips: list[Path] = []
                 for idx, cand in enumerate(chosen, 1):
-                    clip_dest = tmp_dir / f"{idx:03d}_{Path(str(cand.get('clip_name') or 'clip.mp4')).name}"
+                    # Always use a fixed safe temp filename (never embed untrusted manifest clip_name).
+                    clip_dest = tmp_dir / f"{idx:03d}.mp4"
                     self._download_file(client, token, str(cand["file_id"]), clip_dest)
                     local_clips.append(clip_dest)
                 out_mp4 = tmp_dir / f"custom_reel_{digest}.mp4"
