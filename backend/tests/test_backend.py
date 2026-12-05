@@ -350,6 +350,134 @@ class GoogleDrivePublisherTests(unittest.TestCase):
         self.assertEqual(owner_perms, [])
         self.assertEqual(owner_res["shared_with"], ["owner@example.com"])
 
+    def test_drive_publisher_places_candidate_clips_in_clips_subfolder_and_builds_custom_reel(self) -> None:
+        settings = Settings.from_env({
+            "OWNER_EMAIL": "owner@example.com",
+            "PUBLISHER_MODE": "gdrive",
+            "GDRIVE_CLIENT_ID": "gd-cid",
+            "GDRIVE_CLIENT_SECRET": "gd-csec",
+            "GDRIVE_REFRESH_TOKEN": "gd-refresh",
+            "GDRIVE_ROOT_FOLDER_ID": "root-folder-123",
+        })
+        created_folders: list[dict] = []
+        uploaded_parents: dict[str, str] = {}
+        downloaded_ids: list[str] = []
+        counter = [0]
+        pending_meta: dict[str, dict] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "oauth2.googleapis.com/token" in url:
+                return httpx.Response(200, json={"access_token": "drive-tok"})
+            if "/permissions" in url:
+                return httpx.Response(200, json={"id": "perm-1"})
+            if "alt=media" in url and request.method == "GET":
+                fid = url.split("/files/")[1].split("?")[0]
+                downloaded_ids.append(fid)
+                return httpx.Response(200, content=f"mp4-bytes-{fid}".encode("utf-8"))
+            if "upload/drive/v3/files" in url and request.method == "POST":
+                counter[0] += 1
+                meta = json.loads(request.content.decode("utf-8"))
+                sess = f"https://upload.example.com/session/{counter[0]}"
+                pending_meta[sess] = meta
+                uploaded_parents[meta["name"]] = meta["parents"][0]
+                return httpx.Response(200, headers={"Location": sess})
+            if "upload.example.com/session/" in url and request.method == "PUT":
+                fid = f"file-{counter[0]}"
+                return httpx.Response(200, json={"id": fid, "webViewLink": f"https://drive.google.com/file/d/{fid}/view"})
+            if "drive/v3/files" in url and request.method == "POST":
+                meta = json.loads(request.content.decode("utf-8"))
+                created_folders.append(meta)
+                if meta["name"] == "clips":
+                    return httpx.Response(200, json={"id": "folder-clips", "webViewLink": "https://drive.google.com/drive/folders/folder-clips"})
+                return httpx.Response(200, json={"id": "folder-match", "webViewLink": "https://drive.google.com/drive/folders/folder-match"})
+            raise AssertionError(f"Unexpected Drive HTTP call: {request.method} {url}")
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        pub = GoogleDrivePublisher(settings, http_client=client)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage"
+            (stage / "detect").mkdir(parents=True)
+            (stage / "plays" / "clips").mkdir(parents=True)
+            (stage / "court.json").write_text(json.dumps(VALID_COURT), encoding="utf-8")
+            (stage / "detect" / "match_poses.npz").write_bytes(b"npz")
+            (stage / "detect" / "match_highlights.json").write_text("{}", encoding="utf-8")
+            (stage / "plays" / "match_plays.mp4").write_bytes(b"reel")
+            (stage / "plays" / "review.html").write_text("<html></html>", encoding="utf-8")
+            (stage / "plays" / "match_plays.json").write_text("{}", encoding="utf-8")
+            for name in ("match_clip01.mp4", "match_clip02.mp4", "match_clip03.mp4"):
+                (stage / "plays" / "clips" / name).write_bytes(f"bytes-{name}".encode("utf-8"))
+
+            manifest = {
+                "schema_version": 1,
+                "job_id": "job-drive-pool",
+                "reel": "plays/match_plays.mp4",
+                "clips": ["plays/clips/match_clip01.mp4", "plays/clips/match_clip03.mp4"],
+                "candidate_clips": [
+                    {"id": "c01", "rank": 1, "recommended": True, "path": "plays/clips/match_clip01.mp4", "clip_name": "match_clip01.mp4", "play_start_s": 10.0, "play_end_s": 20.0, "start_s": 9.3, "end_s": 20.8, "duration_s": 11.5, "ranking_score": 1.2},
+                    {"id": "c02", "rank": 3, "recommended": False, "path": "plays/clips/match_clip02.mp4", "clip_name": "match_clip02.mp4", "play_start_s": 30.0, "play_end_s": 38.0, "start_s": 29.3, "end_s": 38.8, "duration_s": 9.5, "ranking_score": 0.9},
+                    {"id": "c03", "rank": 2, "recommended": True, "path": "plays/clips/match_clip03.mp4", "clip_name": "match_clip03.mp4", "play_start_s": 50.0, "play_end_s": 60.0, "start_s": 49.3, "end_s": 60.8, "duration_s": 11.5, "ranking_score": 1.1},
+                ],
+                "candidate_clip_count": 3,
+                "selected_unit_count": 2,
+                "poses_npz": "detect/match_poses.npz",
+                "files": [
+                    {"path": "court.json"},
+                    {"path": "detect/match_poses.npz"},
+                    {"path": "detect/match_highlights.json"},
+                    {"path": "plays/match_plays.mp4"},
+                    {"path": "plays/review.html"},
+                    {"path": "plays/match_plays.json"},
+                    {"path": "plays/clips/match_clip01.mp4"},
+                    {"path": "plays/clips/match_clip02.mp4"},
+                    {"path": "plays/clips/match_clip03.mp4"},
+                ],
+            }
+            (stage / "worker_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            tar_path = root / "result.tar"
+            with tarfile.open(tar_path, "w") as archive:
+                for f in stage.rglob("*"):
+                    if f.is_file():
+                        archive.add(f, arcname=f.relative_to(stage).as_posix())
+
+            job = JobRecord(
+                id="job-drive-pool",
+                requester_email="owner@example.com",
+                title="Drive Pool Match",
+                source_type="upload",
+                video_name="match.mp4",
+            )
+            _, result = pub.publish(job, tar_path, root / "work")
+            job.publish_result = result
+
+            # Top-level match folder gets reel/review; clips/ subfolder gets all 3 candidate clips.
+            self.assertEqual([f["name"] for f in created_folders][1], "clips")
+            self.assertEqual(created_folders[1]["parents"], ["folder-match"])
+            self.assertEqual(uploaded_parents["match_plays.mp4"], "folder-match")
+            self.assertEqual(uploaded_parents["review.html"], "folder-match")
+            self.assertEqual(uploaded_parents["match_clip01.mp4"], "folder-clips")
+            self.assertEqual(uploaded_parents["match_clip02.mp4"], "folder-clips")
+            self.assertEqual(uploaded_parents["match_clip03.mp4"], "folder-clips")
+            self.assertEqual(result["clips_folder_id"], "folder-clips")
+            self.assertEqual(len(result["candidates"]), 3)
+
+            # Custom reel stitches ONLY requested clips (chronological c02 -> c03) and uploads to match folder.
+            stitched_names: list[str] = []
+
+            def fake_builder(paths: list[Path], out_mp4: Path) -> Path:
+                stitched_names.extend(p.name for p in paths)
+                out_mp4.write_bytes(b"custom-drive-reel")
+                return out_mp4
+
+            custom = pub.build_custom_reel(job, ["c03", "c02"], order="chronological", reel_builder=fake_builder)
+            self.assertEqual(custom["candidate_ids"], ["c02", "c03"])
+            self.assertEqual(custom["clip_count"], 2)
+            self.assertEqual(len(downloaded_ids), 2)
+            self.assertEqual(uploaded_parents[f"custom_reel_{custom['id']}.mp4"], "folder-match")
+            self.assertTrue(custom["reel_url"].startswith("https://drive.google.com/file/d/"))
+
 
 class BackendApiEndToEndTests(unittest.TestCase):
     def test_local_mode_upload_preview_court_validation_run_and_download(self) -> None:
@@ -612,6 +740,117 @@ class BackendApiEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(rec.sport, DEFAULT_SPORT)
         self.assertEqual(rec.detail_backend, DEFAULT_DETAIL_BACKEND)
+
+    def test_local_custom_reel_endpoint_stitches_user_selected_candidates_and_rejects_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "yolo11s-pose.pt").write_bytes(b"pose")
+
+            settings = Settings.from_env({
+                "AUTH_MODE": "local",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "local",
+                "LOCAL_DATA_DIR": str(data_dir),
+                "HIGHLIGHT_MODELS_DIR": str(models_dir),
+                "LOCAL_WORKER_DEVICE": "mps",
+                "OWNER_EMAIL": "owner@example.com",
+            })
+            repo = InMemoryJobRepository()
+
+            def fake_worker_cli(cmd: list[str]) -> None:
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                stem = Path(cmd[3]).stem
+                if cmd[2] == "worker.highlight.detect":
+                    (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
+                    (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
+                elif cmd[2] == "worker.highlight.plays":
+                    clips_dir = out_dir / "clips"
+                    clips_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f"{stem}_plays.mp4").write_bytes(b"recommended-reel")
+                    for idx, name in enumerate((f"{stem}_clip01.mp4", f"{stem}_clip02.mp4", f"{stem}_clip03.mp4"), 1):
+                        (clips_dir / name).write_bytes(f"clip-{idx}".encode("utf-8"))
+                    (out_dir / "review.html").write_text("<html>review</html>", encoding="utf-8")
+                    cands = [
+                        {"id": "c01", "rank": 2, "recommended": False, "clip": f"clips/{stem}_clip01.mp4", "play_start_s": 10.0, "play_end_s": 18.0, "start_s": 9.35, "end_s": 18.75, "ranking_score": 0.95, "unit_type": "motion_candidate", "boundary_status": "estimated", "features": {}},
+                        {"id": "c02", "rank": 1, "recommended": True, "clip": f"clips/{stem}_clip02.mp4", "play_start_s": 30.0, "play_end_s": 42.0, "start_s": 29.35, "end_s": 42.75, "ranking_score": 1.21, "unit_type": "motion_candidate", "boundary_status": "estimated", "features": {}},
+                        {"id": "c03", "rank": 3, "recommended": False, "clip": f"clips/{stem}_clip03.mp4", "play_start_s": 60.0, "play_end_s": 68.0, "start_s": 59.35, "end_s": 68.75, "ranking_score": 0.88, "unit_type": "motion_candidate", "boundary_status": "estimated", "features": {}},
+                    ]
+                    (out_dir / f"{stem}_plays.json").write_text(
+                        json.dumps({
+                            "reel": f"{stem}_plays.mp4",
+                            "candidate_clips": cands,
+                            "selected_units": [cands[1]],
+                        }),
+                        encoding="utf-8",
+                    )
+
+            def fake_preview(_src, out_jpg: Path) -> Path:
+                out_jpg.parent.mkdir(parents=True, exist_ok=True)
+                out_jpg.write_bytes(b"\xff\xd8\xff\xe0JPG")
+                return out_jpg
+
+            def fake_reel_builder(paths: list[Path], out_mp4: Path) -> Path:
+                out_mp4.parent.mkdir(parents=True, exist_ok=True)
+                out_mp4.write_bytes(b"|".join(p.read_bytes() for p in paths))
+                return out_mp4
+
+            router = build_worker_router(settings, repo, local_command_runner=fake_worker_cli)
+            app = create_app(
+                settings=settings,
+                repo=repo,
+                router=router,
+                preview_extractor=fake_preview,
+                reel_builder=fake_reel_builder,
+                run_local_in_background=False,
+            )
+
+            with TestClient(app) as client:
+                job_id = client.post(
+                    "/api/jobs",
+                    json={"title": "Pool Match", "source_type": "upload", "video_name": "match.mp4", "detail_backend": "none"},
+                ).json()["job"]["id"]
+                client.put(f"/api/jobs/{job_id}/upload", content=b"mp4")
+                client.post(f"/api/jobs/{job_id}/uploaded")
+                started = client.post(f"/api/jobs/{job_id}/start", json={"court": VALID_COURT})
+                self.assertEqual(started.status_code, 200)
+                job_json = started.json()["job"]
+                self.assertEqual(job_json["status"], "DONE")
+                self.assertEqual(len(job_json["result"]["candidates"]), 3)
+                self.assertEqual(len(job_json["result"]["clip_urls"]), 1)
+
+                # Build custom reel in chronological order (c03, c01 -> stitched as c01|c03)
+                res = client.post(
+                    f"/api/jobs/{job_id}/reel",
+                    json={"candidate_ids": ["c03", "c01"], "order": "chronological"},
+                )
+                self.assertEqual(res.status_code, 200)
+                body = res.json()
+                self.assertEqual(body["candidate_ids"], ["c01", "c03"])
+                self.assertEqual(body["clip_count"], 2)
+                self.assertEqual(len(body["job"]["result"]["custom_reels"]), 1)
+                dl = client.get(body["reel_url"].replace("http://127.0.0.1:8000", ""))
+                self.assertEqual(dl.status_code, 200)
+                self.assertEqual(dl.content, b"clip-1|clip-3")
+
+                # Preserve explicit user selection order when order='selection'
+                res_sel = client.post(
+                    f"/api/jobs/{job_id}/reel",
+                    json={"candidate_ids": ["c03", "c01"], "order": "selection"},
+                )
+                self.assertEqual(res_sel.status_code, 200)
+                self.assertEqual(res_sel.json()["candidate_ids"], ["c03", "c01"])
+                dl_sel = client.get(res_sel.json()["reel_url"].replace("http://127.0.0.1:8000", ""))
+                self.assertEqual(dl_sel.content, b"clip-3|clip-1")
+
+                # Reject unknown or duplicate candidate IDs
+                bad_id = client.post(f"/api/jobs/{job_id}/reel", json={"candidate_ids": ["c99"]})
+                self.assertEqual(bad_id.status_code, 422)
+                dup_id = client.post(f"/api/jobs/{job_id}/reel", json={"candidate_ids": ["c01", "c01"]})
+                self.assertEqual(dup_id.status_code, 422)
 
 
 if __name__ == "__main__":

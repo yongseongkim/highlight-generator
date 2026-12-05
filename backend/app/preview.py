@@ -70,3 +70,49 @@ def extract_preview_frame(
         tmp_jpg.unlink(missing_ok=True)
 
     raise RuntimeError("ffmpeg did not produce a non-empty preview JPEG frame")
+
+
+def concat_clips_to_reel(
+    clip_paths: list[Path],
+    out_mp4: Path,
+    *,
+    ffmpeg_bin: str | None = None,
+    command_runner: CommandRunner = _default_run,
+) -> Path:
+    """Losslessly concatenate already-encoded 720p30 H.264/AAC clips via FFmpeg concat demuxer."""
+    if not clip_paths:
+        raise ValueError("clip_paths must contain at least one clip")
+    for path in clip_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Clip file not found for reel concatenation: {path}")
+    binary = ffmpeg_bin or resolve_ffmpeg_binary()
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    listing = out_mp4.with_suffix(".concat.txt")
+    tmp_mp4 = out_mp4.with_suffix(".part.mp4")
+    try:
+        lines = []
+        for clip in clip_paths:
+            escaped = str(clip.resolve()).replace("'", "'\\''")
+            lines.append(f"file '{escaped}'\n")
+        listing.write_text("".join(lines), encoding="utf-8")
+        cmd = [
+            binary,
+            "-y",
+            "-loglevel", "error",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(listing),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(tmp_mp4),
+        ]
+        command_runner(cmd)
+        if not tmp_mp4.is_file() or tmp_mp4.stat().st_size <= 0:
+            raise RuntimeError("ffmpeg did not produce a non-empty custom reel MP4")
+        tmp_mp4.replace(out_mp4)
+        return out_mp4
+    except Exception:
+        tmp_mp4.unlink(missing_ok=True)
+        raise
+    finally:
+        listing.unlink(missing_ok=True)

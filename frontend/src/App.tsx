@@ -195,6 +195,7 @@ export default function App() {
             setResumeJob(job);
             window.scrollTo({ top: 0, behavior: "smooth" });
           }}
+          onJobUpdated={handleJobUpdated}
         />
       </main>
     </div>

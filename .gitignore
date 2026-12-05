@@ -14,6 +14,7 @@ detector/dataset/non-highlight
 __pycache__/
 *.egg-info/
 models/*.pt
+models/*.ts
 models/.cache/
 outputs/
 data/

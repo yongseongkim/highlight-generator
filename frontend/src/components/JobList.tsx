@@ -1,10 +1,14 @@
+import { useState } from "react";
+import { formatClock } from "../candidateSelection";
 import type { JobRecord, JobStatus, MeResponse } from "../types";
+import { CandidatePicker } from "./CandidatePicker";
 
 interface JobListProps {
   me: MeResponse;
   jobs: JobRecord[];
   onRefresh: () => void;
   onResumeCourt: (job: JobRecord) => void;
+  onJobUpdated: (job: JobRecord) => void;
 }
 
 const STATUS_META: Record<JobStatus, { label: string; tone: string }> = {
@@ -39,7 +43,8 @@ function formatDateTime(iso: string): string {
   }
 }
 
-export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
+export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: JobListProps) {
+  const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
   return (
     <section className="card">
       <div className="card-header">
@@ -62,6 +67,9 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
             const meta = STATUS_META[job.status] ?? { label: job.status, tone: "neutral" };
             const targetLabel = TARGET_BADGE[job.assigned_target ?? job.requested_target] ?? job.requested_target;
             const clipUrls = job.result?.clip_urls ?? [];
+            const candidates = job.result?.candidates ?? [];
+            const customReels = job.result?.custom_reels ?? [];
+            const pickerOpen = expandedJobId === job.id;
 
             return (
               <article key={job.id} className="job-item">
@@ -118,10 +126,21 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
                           target="_blank"
                           rel="noreferrer"
                         >
-                          하이라이트 합본 보기
+                          추천 하이라이트 합본 보기
                         </a>
                       ) : (
                         <span className="muted small">선택된 하이라이트 클립이 없습니다.</span>
+                      )}
+                      {candidates.length > 0 && (
+                        <button
+                          type="button"
+                          className={pickerOpen ? "btn-primary" : "btn-secondary"}
+                          onClick={() => setExpandedJobId(pickerOpen ? null : job.id)}
+                        >
+                          {pickerOpen
+                            ? "장면 선택 닫기"
+                            : `장면 선택 · 커스텀 릴 (${candidates.length}개 후보)`}
+                        </button>
                       )}
                       {job.result.folder_url && (
                         <a
@@ -131,6 +150,16 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
                           rel="noreferrer"
                         >
                           {job.result.mode === "gdrive" ? "Google Drive 폴더 열기" : "검토 페이지 열기"}
+                        </a>
+                      )}
+                      {job.result.clips_folder_url && (
+                        <a
+                          className="btn-secondary"
+                          href={job.result.clips_folder_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Drive 후보 클립 폴더
                         </a>
                       )}
                       {job.result.poses_url && (
@@ -145,9 +174,26 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
                       )}
                     </div>
 
+                    {customReels.length > 0 && (
+                      <div className="clip-row">
+                        <span className="muted small">만든 커스텀 릴:</span>
+                        {customReels.map((reel, idx) => (
+                          <a
+                            key={reel.id}
+                            href={reel.reel_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="clip-link custom-reel-link"
+                          >
+                            커스텀 #{idx + 1} ({reel.clip_count}개 · {formatClock(reel.duration_s)})
+                          </a>
+                        ))}
+                      </div>
+                    )}
+
                     {clipUrls.length > 0 && (
                       <div className="clip-row">
-                        <span className="muted small">개별 클립:</span>
+                        <span className="muted small">추천 클립:</span>
                         {clipUrls.map((url, idx) => (
                           <a
                             key={url}
@@ -156,10 +202,20 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt }: JobListProps) {
                             rel="noreferrer"
                             className="clip-link"
                           >
-                            클립 {idx + 1}
+                            추천 {idx + 1}
                           </a>
                         ))}
                       </div>
+                    )}
+
+                    {pickerOpen && candidates.length > 0 && (
+                      <CandidatePicker
+                        job={job}
+                        candidates={candidates}
+                        publisherMode={job.result.mode}
+                        onJobUpdated={onJobUpdated}
+                        onClose={() => setExpandedJobId(null)}
+                      />
                     )}
 
                     {job.result.shared_with && job.result.shared_with.length > 0 && (

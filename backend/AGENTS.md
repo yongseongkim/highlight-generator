@@ -19,10 +19,10 @@ Standalone `uv` FastAPI + PostgreSQL (`psycopg` v3) service with zero PyTorch/CU
 | `app/config.py`, `app/models.py` | Env settings, `JobStatus`, `JobRecord`, `WorkerHeartbeatRecord`, `UserSession` |
 | `app/db/schema.sql`, `app/db/postgres.py`, `app/db/repository.py` | PostgreSQL DDL, `SKIP LOCKED` atomic claim + heartbeat store, in-memory test repo |
 | `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + allowlist), HMAC cookies, Bearer worker auth |
-| `app/preview.py` | `ffmpeg` single-frame preview extraction and `court.json` pre-validation |
+| `app/preview.py` | `ffmpeg` single-frame preview extraction, lossless custom reel concatenation, and `court.json` pre-validation |
 | `app/storage.py` | `LocalDiskStorage` and `OciParStorage` (short-lived single-object PAR URLs + temp cleanup) |
-| `app/publisher.py`, `scripts/auth_gdrive.py` | Safe tar extraction, `LocalFolderPublisher`, owner OAuth `drive.file` `GoogleDrivePublisher` |
-| `app/runner.py`, `app/main.py` | `PostgresWindowsDispatcher`, GCP Batch REST, Tencent TC3 signer, FastAPI app + `frontend/dist` static serving |
+| `app/publisher.py`, `scripts/auth_gdrive.py` | Safe tar extraction, `LocalFolderPublisher`, owner OAuth `drive.file` `GoogleDrivePublisher` (with `clips/` subfolder & custom reel upload) |
+| `app/runner.py`, `app/main.py` | `PostgresWindowsDispatcher`, GCP Batch REST, Tencent TC3 signer, FastAPI app (`POST /api/jobs/{id}/reel`) + `frontend/dist` static serving |
 | `docker-compose.yml`, `Dockerfile`, `.sops.yaml.example` | Local Postgres 16, single-container OCI build bundling `frontend/dist`, `sops` template |
 
 ## Invariants

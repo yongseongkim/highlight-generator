@@ -50,10 +50,11 @@ export function NewJobWizard({
   const [detailBackend, setDetailBackend] = useState<"yoloe" | "sam3" | "none">("sam3");
   const [target, setTarget] = useState<WorkerTargetOption>(me.default_target);
 
-  // Advanced highlight-plays parameters
+  // Advanced highlight-plays parameters (0 = auto duration-proportional)
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [maxHighlights, setMaxHighlights] = useState(5);
-  const [highlightBudget, setHighlightBudget] = useState(120);
+  const [maxHighlights, setMaxHighlights] = useState(0);
+  const [highlightBudget, setHighlightBudget] = useState(0);
+  const [maxCandidateClips, setMaxCandidateClips] = useState(0);
   const [motionBefore, setMotionBefore] = useState(12);
   const [motionAfter, setMotionAfter] = useState(8);
   const [seedPercentile, setSeedPercentile] = useState(95);
@@ -146,6 +147,7 @@ export function NewJobWizard({
         target,
         max_highlights: maxHighlights,
         highlight_budget: highlightBudget,
+        max_candidate_clips: maxCandidateClips,
         motion_before: motionBefore,
         motion_after: motionAfter,
         seed_percentile: seedPercentile,
@@ -305,23 +307,33 @@ export function NewJobWizard({
           {showAdvanced && (
             <div className="advanced-grid">
               <label className="field">
-                <span>최대 클립 수</span>
+                <span>추천 클립 수 (0=길이 비례)</span>
                 <input
                   type="number"
-                  min={1}
-                  max={20}
+                  min={0}
+                  max={50}
                   value={maxHighlights}
                   onChange={(e) => setMaxHighlights(Number(e.target.value))}
                 />
               </label>
               <label className="field">
-                <span>총 길이 예산 (초)</span>
+                <span>추천 예산 초 (0=영상 20%)</span>
                 <input
                   type="number"
-                  min={10}
-                  max={600}
+                  min={0}
+                  max={1200}
                   value={highlightBudget}
                   onChange={(e) => setHighlightBudget(Number(e.target.value))}
+                />
+              </label>
+              <label className="field">
+                <span>후보 장면 풀 (0=분당 4개)</span>
+                <input
+                  type="number"
+                  min={-1}
+                  max={120}
+                  value={maxCandidateClips}
+                  onChange={(e) => setMaxCandidateClips(Number(e.target.value))}
                 />
               </label>
               <label className="field">

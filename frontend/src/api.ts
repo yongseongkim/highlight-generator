@@ -1,4 +1,6 @@
 import type {
+  BuildCustomReelPayload,
+  BuildCustomReelResponse,
   CreateJobPayload,
   CreateJobResponse,
   JobRecord,
@@ -81,6 +83,19 @@ export async function startJob(jobId: string, payload: StartJobPayload): Promise
     },
   );
   return data.job;
+}
+
+export function buildCustomReel(
+  jobId: string,
+  payload: BuildCustomReelPayload,
+): Promise<BuildCustomReelResponse> {
+  return requestJson<BuildCustomReelResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/reel`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 /**

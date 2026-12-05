@@ -155,6 +155,11 @@ class ClipExporter:
         self._warned_kinds.add(kind)
         print(message, file=self._warn_stream or sys.stderr, flush=True)
 
+    @property
+    def resolved_encoder(self) -> str | None:
+        """Return the active encoder after resolution/fallback, or None if not yet resolved."""
+        return self._resolved[2] if self._resolved is not None else None
+
     def resolve(self) -> tuple[str, list[str], str]:
         """Resolve and cache the active FFmpeg binary and flags for this export session."""
         if self._resolved is not None:
@@ -186,6 +191,17 @@ class ClipExporter:
         self._resolved = (self._bundled_ffmpeg, default_flags, DEFAULT_VIDEO_ENCODER)
         return self._resolved
 
+    def fallback_to_default(self, failed_encoder: str) -> tuple[str, list[str], str]:
+        """Switch this exporter session to DEFAULT_VIDEO_ENCODER after a runtime encoder error."""
+        fallback_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
+        self._resolved = (self._bundled_ffmpeg, fallback_flags, DEFAULT_VIDEO_ENCODER)
+        self._warn_once(
+            "runtime",
+            f"[export] WARNING: {failed_encoder} encoding failed at runtime; "
+            f"retrying clip with {DEFAULT_VIDEO_ENCODER}",
+        )
+        return self._resolved
+
     def cut_clip(self, video: Path, start_s: float, end_s: float, destination: Path) -> None:
         """Transcoding discards pre-seek keyframe context; make review clips 720p30."""
         ffmpeg_bin, enc_args, active_encoder = self.resolve()
@@ -202,14 +218,8 @@ class ClipExporter:
                 raise
             # Hardware encoder can still fail at runtime (driver/session limits); switch this exporter
             # to libx264 so this clip retries cleanly and subsequent clips avoid repeated failures.
-            fallback_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
-            self._resolved = (self._bundled_ffmpeg, fallback_flags, DEFAULT_VIDEO_ENCODER)
-            self._warn_once(
-                "runtime",
-                f"[export] WARNING: {active_encoder} encoding failed at runtime; "
-                f"retrying clip with {DEFAULT_VIDEO_ENCODER}",
-            )
-            fallback_cmd = [self._bundled_ffmpeg, *base_prefix[1:], *fallback_flags, *suffix]
+            fallback_bin, fallback_flags, _ = self.fallback_to_default(active_encoder)
+            fallback_cmd = [fallback_bin, *base_prefix[1:], *fallback_flags, *suffix]
             self._runner(fallback_cmd, check=True)
 
 

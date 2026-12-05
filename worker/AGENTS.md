@@ -23,7 +23,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `video.py`, `pose.py`, `extract_pose.py` | CUDA/NVDEC & MPS/OpenCV decoding, batched YOLO poses (+ optional CUDA TensorRT FP16), decode prefetch, CPU ByteTrack, caches |
 | `court.py`, `court_geometry.py` | Player ROI, opt-in line diagnostics, explicit floor landmark calibration |
 | `motion.py` | Strong motion seeds and bounded context expansion |
-| `game_units.py`, `plays.py` | Event-defined plays, motion + TrackNetV3 shuttle refinement, multi-signal scoring (pose + shuttle + audio + VLM), exports |
+| `game_units.py`, `plays.py`, `debug_overlay.py` | Event-defined plays, motion + TrackNetV3 shuttle refinement & tail trimming, multi-signal scoring (pose + shuttle + audio + VLM), opt-in selected-clip debug overlays, exports |
 | `shuttle.py` | Official TrackNetV3 UNet GPU tracking, direct vs interpolated separation, hit/net-crossing/rally analysis (`highlight-shuttle`) |
 | `audio.py` | FFmpeg PCM + NumPy STFT DSP hit transients, rally tempo bursts, post-rally cheer/applause scoring (`highlight-audio`) |
 | `vlm_rerank.py` | Stdlib OpenAI-compatible Vision API reranker (Gemini/OpenAI/local Qwen3-VL) for top-K candidates without boundary verification |
@@ -38,7 +38,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 
 | Files under `worker/` | Responsibility |
 | --- | --- |
-| `contracts.py` | Stdlib-only shared option defaults & enums (`detail_backend`, `video_encoder`, `sport`, VLM pair guard) used by `worker/` and `backend/` |
+| `contracts.py` | Stdlib-only shared option defaults, enums (`detail_backend`, `video_encoder`, `sport`, VLM pair guard), and duration-proportional recommended/candidate clip limits used by `worker/` and `backend/` |
 | `run_job.py`, `packaging.py` | Single-job runner (PAR/YouTube/local), court pre-validation, `result.tar` + `worker_manifest.json` |
 | `par_io.py`, `youtube.py` | Streaming PAR HTTP GET/PUT with token redaction/retries; non-AV1 `yt-dlp` download |
 | `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp`/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |

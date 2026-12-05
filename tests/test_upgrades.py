@@ -841,6 +841,43 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
         self.assertEqual(len(ok_cmds), 1)
         self.assertIn("h264_nvenc", ok_cmds[0])
         self.assertEqual(ok_warn.getvalue(), "")
+        self.assertEqual(exporter.resolved_encoder, "libx264")
+        self.assertEqual(rt_exporter.resolved_encoder, "libx264")
+        self.assertEqual(ok_exporter.resolved_encoder, "h264_nvenc")
+
+    def test_run_job_auto_discovers_tracknetv3_and_respects_opt_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "yolo11s-pose.pt").write_bytes(b"pose")
+            (models_dir / "sam3.pt").write_bytes(b"sam3")
+            video = root / "match.mp4"
+            video.write_bytes(b"mp4")
+            court = root / "court.json"
+            court.write_text(json.dumps(VALID_COURT))
+            base_args = [
+                "--input-file", str(video),
+                "--court-file", str(court),
+                "--output-dir", str(root / "out"),
+            ]
+            env = {"HIGHLIGHT_MODELS_DIR": str(models_dir)}
+
+            # 1) No tracknetv3.pt present -> shuttle_model stays None.
+            cfg_absent = parse_config(base_args, env=env)
+            self.assertIsNone(cfg_absent.shuttle_model)
+
+            # 2) Present models/tracknetv3.pt -> auto-discovered without needing SHUTTLE_MODEL env.
+            tracknet = models_dir / "tracknetv3.pt"
+            tracknet.write_bytes(b"tracknet")
+            cfg_auto = parse_config(base_args, env=env)
+            self.assertEqual(cfg_auto.shuttle_model, tracknet)
+
+            # 3) Explicit opt-out via --no-shuttle or SHUTTLE_MODEL=none disables TrackNetV3.
+            cfg_flag_off = parse_config([*base_args, "--no-shuttle"], env=env)
+            self.assertIsNone(cfg_flag_off.shuttle_model)
+            cfg_env_off = parse_config(base_args, env={**env, "SHUTTLE_MODEL": "none"})
+            self.assertIsNone(cfg_env_off.shuttle_model)
 
     def test_write_json_atomic_replaces_cleanly_and_preserves_existing_file_on_error(self):
         with tempfile.TemporaryDirectory() as td:
@@ -859,6 +896,398 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
                 write_json_atomic(target, {"bad": float("nan")})
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"version": 2, "label": "배드민턴"})
             self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["cache.json"])
+
+    def test_asymmetric_tail_trim_and_shuttle_hit_clamp_cut_post_rally_walking(self):
+        # 10 Hz samples with 3 distinct energy levels:
+        # dead time (0.15), walking/serve-prep (0.80), active rally (2.20).
+        # Rally 1 [10.0..18.0]: serve prep [10.0..11.0] (0.80), active play [11.0..18.0] (2.20),
+        #   followed by post-rally walking [18.1..24.0] (0.80 with one single-frame spike 1.35 at 21.0s)
+        #   and late shuttle-toss hits at 22.0s.
+        # Rally 2 [90.0..98.0]: active play [90.0..98.0] (2.20) with shuttle hits ending at 97.5s,
+        #   followed by energetic side-change walking [98.1..103.0] (1.80) with NO shuttle hits.
+        samples = []
+        for i in range(1500):  # 0.0 .. 149.9s at 10 Hz
+            t = round(i * 0.1, 2)
+            if 10.0 <= t < 11.0:
+                energy = 0.80
+            elif 11.0 <= t <= 18.0:
+                energy = 2.20
+            elif 18.0 < t <= 24.0:
+                energy = 1.35 if abs(t - 21.0) < 0.05 else 0.80
+            elif 90.0 <= t <= 98.0:
+                energy = 2.20
+            elif 98.0 < t <= 103.0:
+                energy = 1.80
+            elif 40.0 <= t <= 58.0:
+                # Extra background rallies so p35 sits in dead/walking and p60 sits above walking (~0.80).
+                energy = 2.10 if (int(t) % 2 == 0) else 0.90
+            else:
+                energy = 0.15 if (i % 2 == 0) else 0.55
+            samples.append({"time_s": t, "energy": energy})
+
+        u1 = GameUnit(
+            "badminton", "motion_candidate", 10.5, 22.0, 10.5, 22.0,
+            "local_motion_lull", "local_motion_lull", False, False, "main",
+            [SportEvent(15.0, "motion_peak", "main", data={"energy": 2.2})],
+            features={"motion_seed_score": 0.82},
+        )
+        u2 = GameUnit(
+            "badminton", "motion_candidate", 90.5, 102.0, 90.5, 102.0,
+            "local_motion_lull", "local_motion_lull", False, False, "main",
+            [SportEvent(94.0, "motion_peak", "main", data={"energy": 2.2})],
+            features={"motion_seed_score": 0.80},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [],
+            "hits": [
+                {"time_s": 12.0}, {"time_s": 14.5}, {"time_s": 17.5},
+                {"time_s": 22.0},  # bogus shuttle toss while walking back
+                {"time_s": 91.0}, {"time_s": 94.0}, {"time_s": 97.5},
+            ],
+            "rallies": [
+                {
+                    "start_s": 9.0, "end_s": 25.0, "start_frame": 270, "end_frame": 750,
+                    "hit_count": 4, "smash_candidate_count": 1, "net_crossings": 3,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 1000.0,
+                    "path_length_px": 1800.0, "verified": False,
+                },
+                {
+                    "start_s": 89.0, "end_s": 104.0, "start_frame": 2670, "end_frame": 3120,
+                    "hit_count": 3, "smash_candidate_count": 1, "net_crossings": 2,
+                    "observed_points": 40, "interpolated_points": 0, "peak_speed_px_s": 1000.0,
+                    "path_length_px": 1800.0, "verified": False,
+                },
+            ],
+        }
+        refined = refine_motion_units_with_shuttle(
+            [u1, u2], shuttle, duration_s=150.0, activity_samples=samples
+        )
+        self.assertEqual(len(refined), 2)
+        r1, r2 = refined[0], refined[1]
+
+        # Rally 1: serve prep at 10.0s is preserved, while 18.1..24.0s walking tail (and 21.0s spike) is trimmed.
+        self.assertLessEqual(r1.play_start_s, 10.5)
+        self.assertGreaterEqual(r1.play_end_s, 17.8)
+        self.assertLessEqual(r1.play_end_s, 19.0)
+        # Tighter default padding (0.65s pre, 0.75s post).
+        self.assertAlmostEqual(r1.start_s, r1.play_start_s - 0.65, places=2)
+        self.assertAlmostEqual(r1.end_s, r1.play_end_s + 0.75, places=2)
+
+        # Rally 2: energetic no-hit side-change walking (98.1..103.0s) is clamped near last shuttle hit (97.5s).
+        self.assertGreaterEqual(r2.play_end_s, 97.5)
+        self.assertLessEqual(r2.play_end_s, 99.0)
+        self.assertEqual(r1.boundary_status, "estimated")
+        self.assertEqual(r2.boundary_status, "estimated")
+
+    def test_marathon_context_limit_extends_only_when_rally_continues(self):
+        # 10 Hz samples:
+        # Marathon rally [10.0..36.0] (2.20 energy) truncated at 28.0s by context_limit inside a huge 120s shuttle blob.
+        # Ended rally [60.0..71.0] (2.20 energy) with context_limit at 74.0s, followed by dead time [71.5..85.0] (0.15)
+        # and a separate rally [86.0..95.0] (2.20).
+        samples = []
+        for i in range(1400):
+            t = round(i * 0.1, 2)
+            if 10.0 <= t <= 36.0:
+                energy = 2.20
+            elif 60.0 <= t <= 71.0:
+                energy = 2.20
+            elif 86.0 <= t <= 95.0:
+                energy = 2.20
+            else:
+                energy = 0.15
+            samples.append({"time_s": t, "energy": energy})
+
+        marathon = GameUnit(
+            "badminton", "motion_candidate", 10.0, 28.0, 10.0, 28.0,
+            "local_motion_lull", "context_limit", False, False, "main",
+            [
+                SportEvent(14.0, "motion_peak", "main", data={"energy": 2.2}),
+                SportEvent(20.0, "motion_peak", "main", data={"energy": 2.2}),
+            ],
+            features={"motion_seed_score": 0.90},
+        )
+        already_ended = GameUnit(
+            "badminton", "motion_candidate", 60.0, 74.0, 60.0, 74.0,
+            "local_motion_lull", "context_limit", False, False, "main",
+            [SportEvent(66.0, "motion_peak", "main", data={"energy": 2.2})],
+            features={"motion_seed_score": 0.85},
+        )
+        shuttle = {
+            "width": 1920, "height": 1080, "net": [[0, 540], [1920, 540]],
+            "points": [], "hits": [],
+            "rallies": [{
+                "start_s": 5.0, "end_s": 115.0, "start_frame": 150, "end_frame": 3450,
+                "hit_count": 40, "smash_candidate_count": 3, "net_crossings": 20,
+                "observed_points": 400, "interpolated_points": 0, "peak_speed_px_s": 1200.0,
+                "path_length_px": 15000.0, "verified": False,
+            }],
+        }
+        refined = refine_motion_units_with_shuttle(
+            [marathon, already_ended], shuttle, duration_s=140.0, activity_samples=samples
+        )
+        self.assertEqual(len(refined), 2)
+        m_out, e_out = refined[0], refined[1]
+
+        # Marathon rally extends cleanly past 28s to ~36s without falsely verifying the boundary.
+        self.assertGreaterEqual(m_out.play_end_s, 35.5)
+        self.assertLessEqual(m_out.play_end_s, 37.0)
+        self.assertEqual(m_out.end_reason, "marathon_pose_continuation")
+        self.assertFalse(m_out.end_verified)
+        self.assertTrue(m_out.features.get("marathon_extended"))
+
+        # Opposite case: already-ended context_limit unit does NOT extend into the 86s rally and trims dead tail.
+        self.assertLessEqual(e_out.play_end_s, 72.5)
+        self.assertFalse(e_out.features.get("marathon_extended"))
+
+    def test_plays_cli_rejects_negative_pre_or_post_seconds(self):
+        from contextlib import redirect_stderr
+        from worker.highlight import plays as plays_mod
+
+        for bad_flag, bad_val in (("--pre-seconds", "-0.1"), ("--post-seconds", "-1")):
+            buf = io.StringIO()
+            with redirect_stderr(buf), self.assertRaises(SystemExit):
+                plays_mod.main([
+                    "dummy.mp4", "--sport", "badminton", "--motion-seeds",
+                    "--poses", "p.npz", "--court", "c.json", bad_flag, bad_val,
+                ])
+            self.assertNotIn("unrecognized arguments", buf.getvalue())
+            self.assertIn("nonnegative", buf.getvalue())
+
+    def test_plays_debug_overlay_exports_only_selected_clips_and_respects_opt_in(self):
+        from contextlib import redirect_stderr
+        import cv2
+        from worker.highlight import plays as plays_mod
+        from worker.highlight.pose import FramePoses, file_identity, save_poses
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "match.mp4"
+            width, height, fps, n_frames = 320, 240, 30.0, 120  # 4.0s synthetic match
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            for f in range(n_frames):
+                frame = np.full((height, width, 3), 40, dtype=np.uint8)
+                cv2.rectangle(frame, (30, 30), (290, 210), (70, 110, 70), 2)
+                writer.write(frame)
+            writer.release()
+
+            court = root / "court.json"
+            court.write_text(json.dumps({
+                "polygon": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                "net": [[0.1, 0.5], [0.9, 0.5]],
+                "normalized": True,
+            }))
+
+            # Poses: Track 1 inside court + Track 2 outside court (bystander).
+            sampled = []
+            for f in range(0, n_frames, 2):
+                t = f / fps
+                k1 = np.zeros((17, 3), dtype=np.float32)
+                k1[:, 2] = 0.9
+                cx = 160.0 + (20.0 * np.sin(t * 6.0) if 1.0 <= t <= 3.0 else 0.0)
+                k1[5] = [cx - 10, 100, 0.9]
+                k1[6] = [cx + 10, 100, 0.9]
+                k1[11] = [cx - 8, 140, 0.9]
+                k1[12] = [cx + 8, 140, 0.9]
+                k1[15] = [cx - 8, 180, 0.9]
+                k1[16] = [cx + 8, 180, 0.9]
+                k2 = k1.copy()
+                k2[:, 0] = 10.0  # outside court (x=10 < 32)
+                fp = FramePoses(
+                    track_ids=np.array([1, 2], dtype=np.int32),
+                    boxes=np.array([[cx - 20, 80, cx + 20, 185], [2, 80, 20, 185]], dtype=np.float32),
+                    scores=np.array([0.95, 0.90], dtype=np.float32),
+                    keypoints=np.stack([k1, k2], axis=0),
+                )
+                sampled.append((f, t, fp))
+            poses_path = root / "match_poses.npz"
+            save_poses(poses_path, sampled, {
+                "video": str(video.resolve()),
+                "source_identity": file_identity(video),
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "frames": n_frames,
+            })
+
+            events_path = root / "events.json"
+            events_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "sport": "badminton",
+                "events": [
+                    {"time_s": 1.0, "kind": "serve", "verified": True},
+                    {"time_s": 3.0, "kind": "shuttle_landed", "verified": True},
+                ],
+            }))
+
+            shuttle_path = root / "shuttle.json"
+            shuttle_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "source_identity": file_identity(video),
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "frames": n_frames,
+                "net": [[32, 120], [288, 120]],
+                "points": [
+                    {"frame_index": 36, "time_s": 1.2, "x": 120, "y": 80, "visibility": 1, "confidence": 0.9, "observation_kind": "observed"},
+                    {"frame_index": 45, "time_s": 1.5, "x": 160, "y": 140, "visibility": 1, "confidence": 0.8, "observation_kind": "interpolated"},
+                    {"frame_index": 54, "time_s": 1.8, "x": 200, "y": 90, "visibility": 1, "confidence": 0.9, "observation_kind": "observed"},
+                ],
+                "hits": [
+                    {"frame_index": 45, "time_s": 1.5, "x": 160, "y": 140, "angle_change_deg": 165.0, "speed_before_px_s": 500.0, "speed_after_px_s": 900.0, "speed_ratio": 1.8, "is_smash_candidate": True, "confidence": 0.9},
+                ],
+                "rallies": [],
+                "summary": {"hit_count": 1},
+            }))
+
+            audio_path = root / "audio.json"
+            audio_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "source_identity": file_identity(video),
+                "has_audio": True,
+                "hits": [{"time_s": 1.5, "strength_z": 8.0, "high_band_energy": 0.5, "is_smash_audio": True}],
+                "rally_bursts": [],
+                "cheers": [{"start_s": 3.0, "end_s": 3.8, "peak_s": 3.4, "peak_z": 4.2, "mean_z": 3.5}],
+                "summary": {"hit_count": 1, "smash_count": 1, "cheer_count": 1},
+            }))
+
+            # 1) Guard: --debug-overlay requires clip export (--no-clips rejected).
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf), self.assertRaises(SystemExit):
+                plays_mod.main([
+                    str(video), "--sport", "badminton", "--events", str(events_path),
+                    "--poses", str(poses_path), "--court", str(court),
+                    "--no-audio", "--no-clips", "--debug-overlay",
+                ])
+            self.assertNotIn("unrecognized arguments", err_buf.getvalue())
+
+            # 2) Opposite case: without --debug-overlay, NO *_debug.mp4 files are produced.
+            out_plain = root / "out_plain"
+            plays_mod.main([
+                str(video), "--sport", "badminton", "--events", str(events_path),
+                "--poses", str(poses_path), "--court", str(court),
+                "--shuttle-evidence", str(shuttle_path), "--audio-evidence", str(audio_path),
+                "--out-dir", str(out_plain), "--reel",
+            ])
+            plain_report = json.loads((out_plain / "match_plays.json").read_text())
+            self.assertEqual(len(plain_report["selected_units"]), 1)
+            self.assertIsNone(plain_report["debug_reel"])
+            self.assertNotIn("debug_clip", plain_report["selected_units"][0])
+            self.assertEqual(list(out_plain.glob("*_debug.mp4")), [])
+
+            # 3) Opt-in --debug-overlay renders decodable debug clip + debug reel and links review.html.
+            out_dbg = root / "out_dbg"
+            plays_mod.main([
+                str(video), "--sport", "badminton", "--events", str(events_path),
+                "--poses", str(poses_path), "--court", str(court),
+                "--shuttle-evidence", str(shuttle_path), "--audio-evidence", str(audio_path),
+                "--out-dir", str(out_dbg), "--reel", "--debug-overlay",
+            ])
+            dbg_report = json.loads((out_dbg / "match_plays.json").read_text())
+            self.assertEqual(dbg_report["video_encoder_actual"], "libx264")
+            self.assertEqual(dbg_report["debug_reel"], "match_plays_debug.mp4")
+            dbg_clip_name = dbg_report["selected_units"][0]["debug_clip"]
+            self.assertTrue(dbg_clip_name.endswith("_debug.mp4"))
+            dbg_clip_path = out_dbg / dbg_clip_name
+            dbg_reel_path = out_dbg / "match_plays_debug.mp4"
+            self.assertTrue(dbg_clip_path.is_file() and dbg_clip_path.stat().st_size > 1000)
+            self.assertTrue(dbg_reel_path.is_file() and dbg_reel_path.stat().st_size > 1000)
+            review_html = (out_dbg / "review.html").read_text()
+            self.assertIn(dbg_clip_name, review_html)
+
+            # Verify exported debug MP4 is decodable and actually drew overlay pixels (differs from plain flat gray).
+            cap = cv2.VideoCapture(str(dbg_clip_path))
+            try:
+                self.assertTrue(cap.isOpened())
+                ok, first_frame = cap.read()
+                self.assertTrue(ok)
+                self.assertGreater(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), 10)
+                self.assertGreater(float(first_frame.std()), 15.0)
+            finally:
+                cap.release()
+
+    def test_plays_exports_wider_candidate_pool_under_clips_dir_and_packages_manifest(self):
+        import cv2
+        from worker.highlight import plays as plays_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "match.mp4"
+            width, height, fps, n_frames = 160, 120, 15.0, 180  # 12.0s synthetic match with 5 rallies
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            for _ in range(n_frames):
+                writer.write(np.full((height, width, 3), 60, dtype=np.uint8))
+            writer.release()
+
+            # 5 distinct verified rallies in a 12s match; recommend only top 2, but export wider pool (all 5).
+            events_path = root / "events.json"
+            events_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "sport": "badminton",
+                "events": [
+                    {"time_s": 0.5, "kind": "serve", "verified": True},
+                    {"time_s": 2.0, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 2.6, "kind": "serve", "verified": True},
+                    {"time_s": 4.2, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 4.8, "kind": "serve", "verified": True},
+                    {"time_s": 6.4, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 7.0, "kind": "serve", "verified": True},
+                    {"time_s": 8.6, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 9.2, "kind": "serve", "verified": True},
+                    {"time_s": 11.2, "kind": "shuttle_landed", "verified": True},
+                ],
+            }))
+
+            out_dir = root / "plays"
+            plays_mod.main([
+                str(video), "--sport", "badminton", "--events", str(events_path),
+                "--no-audio", "--max-highlights", "2", "--highlight-budget", "60",
+                "--out-dir", str(out_dir), "--reel",
+            ])
+            report = json.loads((out_dir / "match_plays.json").read_text())
+
+            # Recommended subset = 2, while candidate_clips pool exports ALL 5 clips under plays/clips/.
+            self.assertEqual(len(report["selected_units"]), 2)
+            self.assertEqual(len(report["candidate_clips"]), 5)
+            self.assertEqual(sum(1 for c in report["candidate_clips"] if c["recommended"]), 2)
+            self.assertEqual(report["selection_policy"]["recommended_count"], 2)
+            self.assertEqual(report["selection_policy"]["exported_candidate_count"], 5)
+            for cand in report["candidate_clips"]:
+                self.assertTrue(cand["clip"].startswith("clips/"))
+                self.assertTrue((out_dir / cand["clip"]).is_file())
+            self.assertTrue((out_dir / report["reel"]).is_file())
+
+            # collect_output_files preserves plays/clips/... paths and exposes compact candidate metadata.
+            detect_dir = root / "detect"
+            detect_dir.mkdir()
+            (detect_dir / "match_poses.npz").write_bytes(b"npz")
+            (detect_dir / "match_highlights.json").write_text("{}")
+            court_path = root / "court.json"
+            court_path.write_text(json.dumps(VALID_COURT))
+            members, summary = collect_output_files(
+                video_stem="match", court_path=court_path, detect_dir=detect_dir, plays_dir=out_dir
+            )
+            arcs = {arc for arc, _ in members}
+            self.assertEqual(summary["selected_unit_count"], 2)
+            self.assertEqual(summary["candidate_clip_count"], 5)
+            self.assertEqual(len(summary["clips"]), 2)
+            self.assertEqual(len(summary["candidate_clips"]), 5)
+            for cand_meta in summary["candidate_clips"]:
+                self.assertTrue(cand_meta["path"].startswith("plays/clips/"))
+                self.assertIn(cand_meta["path"], arcs)
+
+            # Opposite case: --max-candidate-clips -1 exports ONLY recommended clips.
+            out_min = root / "plays_min"
+            plays_mod.main([
+                str(video), "--sport", "badminton", "--events", str(events_path),
+                "--no-audio", "--max-highlights", "2", "--highlight-budget", "60",
+                "--max-candidate-clips", "-1", "--out-dir", str(out_min),
+            ])
+            min_report = json.loads((out_min / "match_plays.json").read_text())
+            self.assertEqual(len(min_report["selected_units"]), 2)
+            self.assertEqual(len(min_report["candidate_clips"]), 2)
+
 
 
 if __name__ == "__main__":
