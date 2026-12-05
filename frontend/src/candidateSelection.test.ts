@@ -3,7 +3,9 @@ import {
   defaultSelectedIds,
   filterAndSortCandidates,
   formatClock,
+  moveSelectedId,
   presetSelectedIds,
+  sanitizeSelectedIds,
   summarizeSelection,
 } from "./candidateSelection";
 import type { CandidateClip } from "./types";
@@ -68,16 +70,33 @@ const SAMPLE: CandidateClip[] = [
 ];
 
 describe("candidateSelection", () => {
-  it("selects recommended candidates by default and supports quick presets", () => {
+  it("selects recommended candidates by default and supports quick presets including zero-recommended pools", () => {
     expect(defaultSelectedIds(SAMPLE)).toEqual(["c01", "c03"]);
     expect(presetSelectedIds(SAMPLE, "recommended")).toEqual(["c01", "c03"]);
     expect(presetSelectedIds(SAMPLE, "top10")).toEqual(["c03", "c01", "c04", "c02"]);
     expect(presetSelectedIds(SAMPLE, "all")).toEqual(["c01", "c02", "c03", "c04"]);
     expect(presetSelectedIds(SAMPLE, "none")).toEqual([]);
+
+    // When zero candidates are recommended, clicking "recommended" preset must select 0 (NOT all).
+    const noRecommended = SAMPLE.map((c) => ({ ...c, recommended: false }));
+    expect(presetSelectedIds(noRecommended, "recommended")).toEqual([]);
+
+    // Truncates top10 and top15 accurately on pools larger than 15.
+    const twenty: CandidateClip[] = Array.from({ length: 20 }, (_, i) => ({
+      ...SAMPLE[0],
+      id: `c${String(i + 1).padStart(3, "0")}`,
+      rank: 20 - i,
+      play_start_s: i * 10,
+      play_end_s: i * 10 + 8,
+    }));
+    expect(presetSelectedIds(twenty, "top10")).toHaveLength(10);
+    expect(presetSelectedIds(twenty, "top10")[0]).toBe("c020");
+    expect(presetSelectedIds(twenty, "top15")).toHaveLength(15);
   });
 
-  it("filters and sorts candidates by rank or chronological order", () => {
-    const selected = new Set(["c01", "c04"]);
+  it("filters and sorts candidates by rank, chronological, or explicit selection order", () => {
+    const selectedOrder = ["c04", "c01"];
+    const selected = new Set(selectedOrder);
     expect(filterAndSortCandidates(SAMPLE, selected, "all", "rank").map((c) => c.id)).toEqual([
       "c03",
       "c01",
@@ -88,16 +107,30 @@ describe("candidateSelection", () => {
       "c01",
       "c04",
     ]);
+    expect(filterAndSortCandidates(SAMPLE, selected, "selected", "selection", selectedOrder).map((c) => c.id)).toEqual([
+      "c04",
+      "c01",
+    ]);
     expect(filterAndSortCandidates(SAMPLE, selected, "recommended", "rank").map((c) => c.id)).toEqual([
       "c03",
       "c01",
     ]);
   });
 
-  it("summarizes selected count and duration and formats mm:ss timestamps", () => {
-    expect(summarizeSelection(SAMPLE, ["c01", "c03"])).toEqual({ count: 2, totalDurationS: 25.8 });
+  it("reorders and sanitizes selected IDs cleanly without mutating input", () => {
+    expect(moveSelectedId(["c01", "c03", "c04"], "c03", -1)).toEqual(["c03", "c01", "c04"]);
+    expect(moveSelectedId(["c01", "c03", "c04"], "c03", 1)).toEqual(["c01", "c04", "c03"]);
+    expect(moveSelectedId(["c01", "c03"], "c01", -1)).toEqual(["c01", "c03"]);
+    expect(sanitizeSelectedIds(SAMPLE, ["c04", "unknown", "c01", "c04"])).toEqual(["c04", "c01"]);
+  });
+
+  it("summarizes selected count and duration and formats mm:ss or h:mm:ss timestamps", () => {
+    expect(summarizeSelection(SAMPLE, ["c01", "c03", "unknown", "c01"])).toEqual({ count: 2, totalDurationS: 25.8 });
     expect(formatClock(0)).toBe("00:00");
+    expect(formatClock(-5)).toBe("00:00");
+    expect(formatClock(Number.NaN)).toBe("00:00");
     expect(formatClock(65.4)).toBe("01:05");
     expect(formatClock(303.7)).toBe("05:03");
+    expect(formatClock(3665.2)).toBe("1:01:05");
   });
 });
