@@ -58,7 +58,7 @@ class WorkerConfig:
     sam_model: Path
     yoloe_model: Path | None = None
     shuttle_model: Path | None = None
-    shuttle_stride: int = 1
+    shuttle_stride: int = 0
     enable_audio: bool = True
     pose_batch_size: int = 0
     pose_tensorrt: bool = False
@@ -194,7 +194,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         action="store_true",
         help="disable TrackNetV3 shuttle tracking even if models/tracknetv3.pt is present",
     )
-    parser.add_argument("--shuttle-stride", type=int, default=_env_int(environ, "SHUTTLE_STRIDE", 1))
+    parser.add_argument("--shuttle-stride", type=int, default=_env_int(environ, "SHUTTLE_STRIDE", 0))
     parser.add_argument(
         "--no-audio",
         action="store_true",
@@ -284,8 +284,8 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         raise ValueError("--input-width must be a positive multiple of 32")
     if args.detect_max_highlights < 0 or args.max_detail_calls < 0 or args.detect_highlight_budget < 0:
         raise ValueError("Detection counts and budgets must be nonnegative")
-    if args.shuttle_stride < 1 or args.pose_batch_size < 0:
-        raise ValueError("--shuttle-stride must be positive and --pose-batch-size nonnegative")
+    if args.shuttle_stride < 0 or args.pose_batch_size < 0:
+        raise ValueError("--shuttle-stride and --pose-batch-size must be nonnegative")
     validate_vlm_pair(args.vlm_api_url, args.vlm_model)
     if not 1 <= args.vlm_top_k <= 30 or not 1 <= args.vlm_keyframes <= 6:
         raise ValueError("--vlm-top-k must be in [1, 30] and --vlm-keyframes in [1, 6]")

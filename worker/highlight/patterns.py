@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import asdict
 import html
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, TextIO
 
@@ -124,8 +127,27 @@ def _ffmpeg_supports_encoder(ffmpeg_bin: str, encoder: str) -> bool:
     return any(encoder in line.split() for line in proc.stdout.splitlines())
 
 
+def recommended_export_workers(
+    resolved_encoder: str,
+    clip_count: int,
+    requested_workers: int = 0,
+) -> int:
+    """Choose a safe concurrent FFmpeg clip-export worker count for the active encoder."""
+    if requested_workers < 0:
+        raise ValueError("export workers must be nonnegative (0 = auto)")
+    if clip_count <= 1:
+        return 1
+    if requested_workers > 0:
+        return min(clip_count, int(requested_workers))
+    if resolved_encoder == DEFAULT_VIDEO_ENCODER:
+        cpu_budget = max(1, (os.cpu_count() or 2) // 2)
+        return min(clip_count, 4, cpu_budget)
+    # Consumer GPUs (e.g. GeForce NVENC / VideoToolbox) have limited concurrent hardware encoder sessions.
+    return min(clip_count, 2)
+
+
 class ClipExporter:
-    """Export 720p30 H.264 review clips with instance-scoped hardware-encoder fallback."""
+    """Export 720p30 H.264 review clips with thread-safe hardware-encoder fallback."""
 
     def __init__(
         self,
@@ -147,6 +169,7 @@ class ClipExporter:
         self._encoder_probe = encoder_probe
         self._runner = runner
         self._warn_stream = warn_stream
+        self._lock = threading.Lock()
         self._resolved: tuple[str, list[str], str] | None = None
         self._warned_kinds: set[str] = set()
 
@@ -159,59 +182,71 @@ class ClipExporter:
     @property
     def resolved_encoder(self) -> str | None:
         """Return the active encoder after resolution/fallback, or None if not yet resolved."""
-        return self._resolved[2] if self._resolved is not None else None
+        with self._lock:
+            return self._resolved[2] if self._resolved is not None else None
 
     def resolve(self) -> tuple[str, list[str], str]:
         """Resolve and cache the active FFmpeg binary and flags for this export session."""
-        if self._resolved is not None:
-            return self._resolved
-        default_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
-        if self.requested_encoder == DEFAULT_VIDEO_ENCODER:
+        with self._lock:
+            if self._resolved is not None:
+                return self._resolved
+            default_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
+            if self.requested_encoder == DEFAULT_VIDEO_ENCODER:
+                self._resolved = (self._bundled_ffmpeg, default_flags, DEFAULT_VIDEO_ENCODER)
+                return self._resolved
+            # System ffmpeg (Windows/Linux/macOS) typically ships with NVENC/VideoToolbox whereas
+            # imageio_ffmpeg's bundled Linux binary omits h264_nvenc.
+            candidates: list[str] = []
+            if self._system_ffmpeg:
+                candidates.append(self._system_ffmpeg)
+            if self._bundled_ffmpeg not in candidates:
+                candidates.append(self._bundled_ffmpeg)
+            for binary in candidates:
+                if self._encoder_probe(binary, self.requested_encoder):
+                    self._resolved = (
+                        binary,
+                        list(VIDEO_ENCODER_FFMPEG_FLAGS[self.requested_encoder]),
+                        self.requested_encoder,
+                    )
+                    return self._resolved
+            self._warn_once(
+                "unavailable",
+                f"[export] WARNING: {self.requested_encoder} is unavailable in system/bundled ffmpeg; "
+                f"falling back to {DEFAULT_VIDEO_ENCODER}",
+            )
             self._resolved = (self._bundled_ffmpeg, default_flags, DEFAULT_VIDEO_ENCODER)
             return self._resolved
-        # System ffmpeg (Windows/Linux/macOS) typically ships with NVENC/VideoToolbox whereas
-        # imageio_ffmpeg's bundled Linux binary omits h264_nvenc.
-        candidates: list[str] = []
-        if self._system_ffmpeg:
-            candidates.append(self._system_ffmpeg)
-        if self._bundled_ffmpeg not in candidates:
-            candidates.append(self._bundled_ffmpeg)
-        for binary in candidates:
-            if self._encoder_probe(binary, self.requested_encoder):
-                self._resolved = (
-                    binary,
-                    list(VIDEO_ENCODER_FFMPEG_FLAGS[self.requested_encoder]),
-                    self.requested_encoder,
-                )
-                return self._resolved
-        self._warn_once(
-            "unavailable",
-            f"[export] WARNING: {self.requested_encoder} is unavailable in system/bundled ffmpeg; "
-            f"falling back to {DEFAULT_VIDEO_ENCODER}",
-        )
-        self._resolved = (self._bundled_ffmpeg, default_flags, DEFAULT_VIDEO_ENCODER)
-        return self._resolved
 
     def fallback_to_default(self, failed_encoder: str) -> tuple[str, list[str], str]:
         """Switch this exporter session to DEFAULT_VIDEO_ENCODER after a runtime encoder error."""
-        fallback_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
-        self._resolved = (self._bundled_ffmpeg, fallback_flags, DEFAULT_VIDEO_ENCODER)
-        self._warn_once(
-            "runtime",
-            f"[export] WARNING: {failed_encoder} encoding failed at runtime; "
-            f"retrying clip with {DEFAULT_VIDEO_ENCODER}",
-        )
-        return self._resolved
+        with self._lock:
+            fallback_flags = list(VIDEO_ENCODER_FFMPEG_FLAGS[DEFAULT_VIDEO_ENCODER])
+            self._resolved = (self._bundled_ffmpeg, fallback_flags, DEFAULT_VIDEO_ENCODER)
+            self._warn_once(
+                "runtime",
+                f"[export] WARNING: {failed_encoder} encoding failed at runtime; "
+                f"retrying clip with {DEFAULT_VIDEO_ENCODER}",
+            )
+            return self._resolved
 
-    def cut_clip(self, video: Path, start_s: float, end_s: float, destination: Path) -> None:
+    def cut_clip(
+        self,
+        video: Path,
+        start_s: float,
+        end_s: float,
+        destination: Path,
+        *,
+        ffmpeg_threads: int | None = None,
+    ) -> None:
         """Transcoding discards pre-seek keyframe context; make review clips 720p30."""
         ffmpeg_bin, enc_args, active_encoder = self.resolve()
+        thread_args = ["-threads", str(ffmpeg_threads)] if (ffmpeg_threads and ffmpeg_threads > 0) else []
         base_prefix = [
             ffmpeg_bin, "-y", "-loglevel", "error", "-ss", f"{start_s:.6f}",
             "-i", str(video), "-t", f"{end_s - start_s:.6f}", "-map", "0:v:0", "-map", "0:a?",
             "-vf", "scale=1280:-2,fps=30",
         ]
-        suffix = ["-c:a", "aac", "-movflags", "+faststart", str(destination)]
+        suffix = [*thread_args, "-c:a", "aac", "-movflags", "+faststart", str(destination)]
         try:
             self._runner([*base_prefix, *enc_args, *suffix], check=True)
         except subprocess.CalledProcessError:
@@ -222,6 +257,51 @@ class ClipExporter:
             fallback_bin, fallback_flags, _ = self.fallback_to_default(active_encoder)
             fallback_cmd = [fallback_bin, *base_prefix[1:], *fallback_flags, *suffix]
             self._runner(fallback_cmd, check=True)
+
+
+def export_clips(
+    exporter: ClipExporter,
+    jobs: list[tuple[Path, float, float, Path]],
+    *,
+    max_workers: int = 0,
+) -> int:
+    """Export (video, start_s, end_s, destination) clip jobs with safe auto-parallelism.
+
+    Returns the effective worker count used. On failure, pending unstarted jobs are
+    cancelled immediately and the first exception is re-raised.
+    """
+    if not jobs:
+        return 0
+    _, _, active_enc = exporter.resolve()
+    workers = recommended_export_workers(active_enc, len(jobs), max_workers)
+    if workers <= 1:
+        for video, start_s, end_s, destination in jobs:
+            exporter.cut_clip(video, start_s, end_s, destination)
+        return 1
+    per_worker_threads = max(1, (os.cpu_count() or 4) // workers)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [
+        pool.submit(
+            exporter.cut_clip,
+            video,
+            start_s,
+            end_s,
+            destination,
+            ffmpeg_threads=per_worker_threads,
+        )
+        for video, start_s, end_s, destination in jobs
+    ]
+    try:
+        for fut in as_completed(futures):
+            fut.result()
+    except Exception:
+        for fut in futures:
+            fut.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return workers
 
 
 def _reel(clips: list[Path], destination: Path) -> None:

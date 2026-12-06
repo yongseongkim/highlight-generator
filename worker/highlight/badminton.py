@@ -45,7 +45,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--object-model", type=Path, help="badminton: local YOLO object checkpoint for --detail-backend yolo")
     parser.add_argument("--shuttle-model", type=Path, help="badminton: optional TrackNetV3 .pt checkpoint for continuous shuttle tracking")
-    parser.add_argument("--shuttle-stride", type=int, default=1, help="badminton: TrackNetV3 frame stride (default: 1)")
+    parser.add_argument("--shuttle-stride", type=int, default=0, help="badminton: TrackNetV3 frame stride (0 = auto ~30fps)")
     parser.add_argument("--detail-keyframes", "--sam-keyframes", type=int, default=3, help="badminton: 1-9 detail keyframes per selected moment (default: 3)")
     parser.add_argument("--max-detail-calls", "--max-sam-calls", type=int, default=90, help="badminton: hard per-video detail inference budget (default: 90)")
     parser.add_argument("--detail-prompts", nargs="+", default=["badminton racket", "shuttlecock"], help="badminton: open-vocabulary text prompts (YOLOE/SAM 3)")
@@ -57,8 +57,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("Badminton rates, scores and durations must be finite")
     if args.pose_fps <= 0 or args.highlight_budget < 0 or args.max_highlights < 0 or args.max_detail_calls < 0:
         parser.error("Pose FPS must be positive; budgets and counts must be nonnegative")
-    if args.shuttle_stride < 1:
-        parser.error("--shuttle-stride must be positive")
+    if args.shuttle_stride < 0:
+        parser.error("--shuttle-stride must be nonnegative (0 = auto ~30fps)")
     if not 0 <= args.event_threshold <= 1 or not 1 <= args.detail_keyframes <= 9:
         parser.error("--event-threshold must be in [0, 1]; --detail-keyframes must be in [1, 9]")
     if args.pre_seconds < 0 or args.post_seconds < 0 or args.pre_seconds + args.post_seconds <= 0:
@@ -198,6 +198,13 @@ def run(args: argparse.Namespace, cut_clip, poses_match) -> None:
             timings.update(sam_calls=detector.calls, sam_inference_s=detector.inference_s,
                            sam_load_s=timings["detail_load_s"], sam_analysis_s=timings["detail_analysis_s"],
                            sam_actual_device=str(parameter.device), sam_dtype=str(parameter.dtype))
+        # Release SAM 3 / YOLOE VRAM before running TrackNetV3 on 8 GB GPUs.
+        del detector
+        if device.startswith("cuda"):
+            import gc
+            import torch
+            gc.collect()
+            torch.cuda.empty_cache()
 
     shuttle_evidence_name = None
     shuttle_summary = None
