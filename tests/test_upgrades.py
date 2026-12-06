@@ -1493,6 +1493,163 @@ class WorkerUpgradeWiringTests(unittest.TestCase):
                     video_stem="match", court_path=court_path, detect_dir=detect_dir, plays_dir=bad_plays
                 )
 
+    def test_shuttle_auto_stride_interpolation_and_fast_heatmap_peak_parity(self):
+        from worker.highlight.shuttle import resolve_shuttle_stride
+
+        # 1) Auto stride targets ~30fps: 30fps -> 1, 60fps -> 2, 120fps -> 4; explicit overrides preserved.
+        self.assertEqual(resolve_shuttle_stride(30.0, 0), 1)
+        self.assertEqual(resolve_shuttle_stride(29.97, 0), 1)
+        self.assertEqual(resolve_shuttle_stride(59.87, 0), 2)
+        self.assertEqual(resolve_shuttle_stride(60.0, 0), 2)
+        self.assertEqual(resolve_shuttle_stride(120.0, 0), 4)
+        self.assertEqual(resolve_shuttle_stride(60.0, 1), 1)
+        self.assertEqual(resolve_shuttle_stride(30.0, 3), 3)
+        with self.assertRaises(ValueError):
+            resolve_shuttle_stride(60.0, -1)
+
+        # 2) Stride-aware interpolation: stride=2 adjacent frames (0, 2, 4) must NOT invent odd frames,
+        # while a 1-step gap (4 -> 8) fills frame 6 and a 5-step gap (8 -> 20) stays unfilled.
+        obs = [
+            ShuttlePoint(0, 0.0, 100.0, 100.0, 1, 0.9, "observed"),
+            ShuttlePoint(2, 2 / 60.0, 120.0, 110.0, 1, 0.9, "observed"),
+            ShuttlePoint(4, 4 / 60.0, 140.0, 120.0, 1, 0.9, "observed"),
+            ShuttlePoint(8, 8 / 60.0, 180.0, 140.0, 1, 0.9, "observed"),
+            ShuttlePoint(20, 20 / 60.0, 300.0, 200.0, 1, 0.9, "observed"),
+        ]
+        filled = interpolate_short_gaps(obs, max_gap_frames=4, fps=30.0, stride=2)
+        interp = [p for p in filled if p.observation_kind == "interpolated"]
+        self.assertEqual([p.frame_index for p in interp], [6])
+        self.assertAlmostEqual(interp[0].x, 160.0, places=2)
+        self.assertAlmostEqual(interp[0].y, 130.0, places=2)
+
+        # 3) Fast connected-component peak extraction selects the brighter blob and exact weighted centroid.
+        hm = np.zeros((288, 512), dtype=np.float32)
+        # Smaller decoy blob around (50, 50) peak 0.72
+        hm[49:52, 49:52] = 0.72
+        # Brighter true blob around (120, 200) with asymmetric weights
+        hm[120, 200] = 0.95
+        hm[120, 201] = 0.65
+        hm[121, 200] = 0.55
+        found, x, y, conf = extract_heatmap_peak(hm, src_width=1920, src_height=1080, threshold=0.5)
+        self.assertTrue(found)
+        self.assertAlmostEqual(conf, 0.95, places=4)
+        exp_cx = (200 * 0.95 + 201 * 0.65 + 200 * 0.55) / (0.95 + 0.65 + 0.55)
+        exp_cy = (120 * 0.95 + 120 * 0.65 + 121 * 0.55) / (0.95 + 0.65 + 0.55)
+        self.assertAlmostEqual(x, (exp_cx + 0.5) * (1920 / 512), places=3)
+        self.assertAlmostEqual(y, (exp_cy + 0.5) * (1080 / 288), places=3)
+
+    def test_clip_exporter_thread_safe_and_parallel_plays_export_preserves_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import cv2
+        from worker.highlight import plays as plays_mod
+        from worker.highlight.patterns import export_clips, recommended_export_workers
+
+        # 1) Recommended worker count scales deterministically by CPU count and encoder type.
+        with patch("os.cpu_count", return_value=12):
+            self.assertEqual(recommended_export_workers("libx264", 1), 1)
+            self.assertEqual(recommended_export_workers("libx264", 20), 4)
+            self.assertEqual(recommended_export_workers("libx264", 2), 2)
+            self.assertEqual(recommended_export_workers("h264_nvenc", 20), 2)
+            self.assertEqual(recommended_export_workers("h264_videotoolbox", 20), 2)
+        with patch("os.cpu_count", return_value=2):
+            self.assertEqual(recommended_export_workers("libx264", 20), 1)
+
+        # 2) Concurrent runtime NVENC failures warn once and settle cleanly to libx264.
+        warn_buf = io.StringIO()
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], check: bool = True) -> None:
+            calls.append(list(cmd))
+            if "h264_nvenc" in cmd:
+                raise subprocess.CalledProcessError(1, cmd)
+
+        exporter = ClipExporter(
+            "h264_nvenc",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg="/usr/bin/ffmpeg",
+            encoder_probe=lambda b, e: b == "/usr/bin/ffmpeg" and e == "h264_nvenc",
+            runner=fake_runner,
+            warn_stream=warn_buf,
+        )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(exporter.cut_clip, Path("in.mp4"), float(i), float(i + 2), Path(f"out_{i}.mp4"))
+                for i in range(6)
+            ]
+            for f in futs:
+                f.result()
+        self.assertEqual(exporter.resolved_encoder, "libx264")
+        rt_warnings = [ln for ln in warn_buf.getvalue().splitlines() if "retrying clip with libx264" in ln]
+        self.assertEqual(len(rt_warnings), 1)
+
+        # 3) export_clips propagates failures cleanly and cancels unstarted jobs.
+        started_clips: list[str] = []
+        started_lock = threading.Lock()
+        gate = threading.Event()
+
+        def failing_runner(cmd: list[str], check: bool = True) -> None:
+            out_name = Path(cmd[-1]).name
+            with started_lock:
+                started_clips.append(out_name)
+            if out_name == "fail_1.mp4":
+                gate.set()
+                raise subprocess.CalledProcessError(1, cmd)
+            gate.wait(timeout=2.0)
+
+        fail_exporter = ClipExporter(
+            "libx264",
+            bundled_ffmpeg="/bundled/ffmpeg",
+            system_ffmpeg=None,
+            runner=failing_runner,
+        )
+        jobs = [(Path("in.mp4"), float(i), float(i + 1), Path(f"fail_{i}.mp4")) for i in range(8)]
+        with self.assertRaises(subprocess.CalledProcessError):
+            export_clips(fail_exporter, jobs, max_workers=2)
+        self.assertIn("fail_1.mp4", started_clips)
+        self.assertLess(len(started_clips), len(jobs))
+
+        # 4) plays.main auto-parallelizes candidate clip export without adding extra CLI flags,
+        # preserving chronological clip IDs (c001..c004) and a valid concatenated reel.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            video = root / "match.mp4"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (160, 120))
+            for _ in range(180):
+                writer.write(np.full((120, 160, 3), 70, dtype=np.uint8))
+            writer.release()
+
+            events_path = root / "events.json"
+            events_path.write_text(json.dumps({
+                "video": str(video.resolve()),
+                "sport": "badminton",
+                "events": [
+                    {"time_s": 0.5, "kind": "serve", "verified": True},
+                    {"time_s": 2.0, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 2.8, "kind": "serve", "verified": True},
+                    {"time_s": 4.5, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 5.3, "kind": "serve", "verified": True},
+                    {"time_s": 7.0, "kind": "shuttle_landed", "verified": True},
+                    {"time_s": 7.8, "kind": "serve", "verified": True},
+                    {"time_s": 10.5, "kind": "shuttle_landed", "verified": True},
+                ],
+            }))
+
+            out_dir = root / "plays_par"
+            with patch("os.cpu_count", return_value=8):
+                plays_mod.main([
+                    str(video), "--sport", "badminton", "--events", str(events_path),
+                    "--no-audio", "--max-highlights", "2", "--highlight-budget", "60",
+                    "--out-dir", str(out_dir), "--reel",
+                ])
+            report = json.loads((out_dir / "match_plays.json").read_text())
+            self.assertEqual([c["id"] for c in report["candidate_clips"]], ["c001", "c002", "c003", "c004"])
+            self.assertEqual(len(report["selected_units"]), 2)
+            for cand in report["candidate_clips"]:
+                self.assertTrue((out_dir / cand["clip"]).is_file())
+            self.assertTrue((out_dir / report["reel"]).is_file())
+            self.assertEqual(report["timing"]["export_workers"], 4)
+
 
 
 if __name__ == "__main__":

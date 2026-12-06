@@ -39,7 +39,7 @@ from worker.highlight.game_units import (
 )
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from worker.highlight.patterns import ClipExporter, _reel, load_evidence
+from worker.highlight.patterns import ClipExporter, _reel, export_clips, load_evidence
 from worker.highlight.pose import file_identity, load_poses
 from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
@@ -481,6 +481,8 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
     debug_elapsed = 0.0
+    clip_jobs: list[tuple[Path, float, float, Path]] = []
+    debug_jobs: list[tuple[object, Path, int]] = []
     for i, unit in enumerate(exported_pool, 1):
         is_recommended = id(unit) in selected_ids
         rank = rank_map.get(id(unit), i)
@@ -493,20 +495,27 @@ def main(argv: list[str] | None = None) -> None:
         }
         if exporter is not None:
             clip = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}.mp4"
-            exporter.cut_clip(args.video, unit.start_s, unit.end_s, clip)
+            clip_jobs.append((args.video, unit.start_s, unit.end_s, clip))
             window["clip"] = f"clips/{clip.name}"
             if is_recommended:
                 clips.append(clip)
         if is_recommended:
             if debug_renderer is not None:
-                t_dbg = time.perf_counter()
                 debug_clip = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}_debug.mp4"
-                debug_renderer.render_unit(unit, debug_clip, rank=rank)
+                debug_jobs.append((unit, debug_clip, rank))
                 window["debug_clip"] = f"clips/{debug_clip.name}"
                 debug_clips.append(debug_clip)
-                debug_elapsed += time.perf_counter() - t_dbg
             selected_windows.append(window)
         candidate_windows.append(window)
+
+    export_workers = export_clips(exporter, clip_jobs) if (exporter is not None and clip_jobs) else 0
+
+    if debug_renderer is not None and debug_jobs:
+        t_dbg = time.perf_counter()
+        for unit, debug_clip, rank in debug_jobs:
+            debug_renderer.render_unit(unit, debug_clip, rank=rank)
+        debug_elapsed += time.perf_counter() - t_dbg
+
     reel = args.out_dir / f"{args.video.stem}_plays.mp4"
     if args.reel and clips:
         _reel(clips, reel)
@@ -516,6 +525,8 @@ def main(argv: list[str] | None = None) -> None:
         _reel(debug_clips, debug_reel)
         debug_elapsed += time.perf_counter() - t_dbg
     timings["export_s"] = time.perf_counter() - t0
+    if exporter is not None and clip_jobs:
+        timings["export_workers"] = export_workers
     if args.debug_overlay:
         timings["debug_overlay_s"] = debug_elapsed
     timings["total_before_json_s"] = time.perf_counter() - started

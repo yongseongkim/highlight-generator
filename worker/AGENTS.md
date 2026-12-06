@@ -24,10 +24,10 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `court.py`, `court_geometry.py` | Player ROI, opt-in line diagnostics, explicit floor landmark calibration |
 | `motion.py` | Strong motion seeds and bounded context expansion |
 | `game_units.py`, `plays.py`, `debug_overlay.py` | Event-defined plays, motion + TrackNetV3 shuttle refinement & tail trimming, multi-signal scoring (pose + shuttle + audio + VLM), opt-in selected-clip debug overlays, exports |
-| `shuttle.py` | Official TrackNetV3 UNet GPU tracking, direct vs interpolated separation, hit/net-crossing/rally analysis (`highlight-shuttle`) |
+| `shuttle.py` | Official TrackNetV3 UNet GPU tracking (NVDEC/OpenCV + CUDA FP16 + auto ~30fps stride), direct vs interpolated separation, hit/net-crossing/rally analysis (`highlight-shuttle`) |
 | `audio.py` | FFmpeg PCM + NumPy STFT DSP hit transients, rally tempo bursts, post-rally cheer/applause scoring (`highlight-audio`) |
 | `vlm_rerank.py` | Stdlib OpenAI-compatible Vision API reranker (Gemini/OpenAI/local Qwen3-VL) for top-K candidates without boundary verification |
-| `pattern_signals.py`, `patterns.py`, `io_utils.py` | Temporal action rules, cached detail support, optional refinement, `ClipExporter` (H.264/NVENC/VideoToolbox), atomic JSON cache writes |
+| `pattern_signals.py`, `patterns.py`, `io_utils.py` | Temporal action rules, cached detail support, optional refinement, thread-safe `ClipExporter` + `export_clips` (H.264/NVENC/VideoToolbox), atomic JSON cache writes |
 | `badminton.py`, `badminton_events.py` | Sparse pose candidates, budgeted SAM 3 (default) / YOLOE / YOLO keyframes, optional TrackNetV3 stage |
 | `detect.py`, `signals.py`, `candidates.py`, `shots.py` | Sport dispatch, original cues, inferred basket outcomes |
 | `sam.py`, `objects.py`, `viz.py` | SAM 3 (`Sam3`, default), opt-in YOLOE (`YoloEObjects`), closed-set YOLO (`YoloObjects`), visualization |
@@ -45,8 +45,9 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `Dockerfile`, `scripts/build_and_push.sh` | CUDA 12.8 pre-baked container (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`) |
 
 `scripts/benchmark_pose.py`, `benchmark_patterns.py`, `benchmark_fusion.py`,
-`monitor_mac.py`, and `plot_mac_benchmark.py` measure inference, cached extraction,
-and Mac resources. Behavior tests live in `../tests/`.
+`benchmark_worker_perf.py`, `monitor_mac.py`, and `plot_mac_benchmark.py`
+measure inference, cached extraction, worker TrackNetV3/clip-export perf, and
+Mac resources. Behavior tests live in `../tests/`.
 
 ## Invariants
 

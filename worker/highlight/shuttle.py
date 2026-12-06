@@ -15,6 +15,7 @@ Invariants:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -26,17 +27,35 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from worker.highlight.court import load_net, load_polygon
 from worker.highlight.extract_pose import MODELS_DIR
 from worker.highlight.game_units import SportEvent
 from worker.highlight.io_utils import write_json_atomic
 from worker.highlight.pose import file_identity
-from worker.highlight.video import resolve_device
+from worker.highlight.video import open_video, resolve_device
 
 TRACKNET_HEIGHT = 288
 TRACKNET_WIDTH = 512
 DEFAULT_TRACKNET_MODEL = "tracknetv3.pt"
+DEFAULT_SHUTTLE_TARGET_FPS = 30.0
+
+
+def resolve_shuttle_stride(
+    fps: float,
+    requested_stride: int = 0,
+    *,
+    target_fps: float = DEFAULT_SHUTTLE_TARGET_FPS,
+) -> int:
+    """Resolve effective TrackNetV3 frame stride (0 = auto ~30fps matching TrackNetV3 training rate)."""
+    if requested_stride < 0:
+        raise ValueError("stride must be nonnegative (0 = auto ~30fps)")
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Video FPS must be finite and positive")
+    if requested_stride > 0:
+        return int(requested_stride)
+    return max(1, int(round(fps / max(target_fps, 1.0))))
 
 
 class Conv2DBlock(nn.Module):
@@ -222,24 +241,29 @@ def extract_heatmap_peak(
         x = (float(px) + 0.5) * (src_width / heatmap.shape[1])
         y = (float(py) + 0.5) * (src_height / heatmap.shape[0])
         return True, x, y, max_val
-    # Choose the connected component containing the highest heatmap peak.
-    best_label = 1
-    best_peak = -1.0
-    for label_idx in range(1, num_labels):
-        comp_peak = float(np.max(heatmap[labels == label_idx]))
-        if comp_peak > best_peak:
-            best_peak = comp_peak
-            best_label = label_idx
-    ys, xs = np.nonzero(labels == best_label)
-    weights = heatmap[ys, xs].astype(np.float64)
+    # Choose the connected component containing the global heatmap peak via its bounding ROI.
+    py, px = np.unravel_index(int(np.argmax(heatmap)), heatmap.shape)
+    best_label = int(labels[py, px])
+    if best_label <= 0:
+        x = (float(px) + 0.5) * (src_width / heatmap.shape[1])
+        y = (float(py) + 0.5) * (src_height / heatmap.shape[0])
+        return True, x, y, max_val
+    left = int(stats[best_label, cv2.CC_STAT_LEFT])
+    top = int(stats[best_label, cv2.CC_STAT_TOP])
+    bw = int(stats[best_label, cv2.CC_STAT_WIDTH])
+    bh = int(stats[best_label, cv2.CC_STAT_HEIGHT])
+    roi_labels = labels[top : top + bh, left : left + bw]
+    roi_hm = heatmap[top : top + bh, left : left + bw]
+    ry, rx = np.nonzero(roi_labels == best_label)
+    weights = roi_hm[ry, rx].astype(np.float64)
     total = float(weights.sum())
     if total <= 0:
         return False, 0.0, 0.0, 0.0
-    cx = float(np.dot(xs, weights) / total)
-    cy = float(np.dot(ys, weights) / total)
+    cx = float(np.dot(rx + left, weights) / total)
+    cy = float(np.dot(ry + top, weights) / total)
     x = (cx + 0.5) * (src_width / heatmap.shape[1])
     y = (cy + 0.5) * (src_height / heatmap.shape[0])
-    return True, x, y, best_peak
+    return True, x, y, max_val
 
 
 def interpolate_short_gaps(
@@ -247,6 +271,7 @@ def interpolate_short_gaps(
     *,
     max_gap_frames: int = 4,
     fps: float = 30.0,
+    stride: int = 1,
 ) -> list[ShuttlePoint]:
     """Fill short missing spans linearly as strictly separate `interpolated` records.
 
@@ -254,6 +279,8 @@ def interpolate_short_gaps(
     are for continuity inspection only and must never be used to verify hits,
     net crossings, or landings.
     """
+    if stride < 1:
+        raise ValueError("stride must be positive")
     if max_gap_frames <= 0 or len(points) < 2:
         return list(points)
     observed = sorted(
@@ -265,11 +292,12 @@ def interpolate_short_gaps(
     result: list[ShuttlePoint] = [observed[0]]
     for prev_pt, next_pt in zip(observed, observed[1:]):
         frame_gap = next_pt.frame_index - prev_pt.frame_index
-        if 1 < frame_gap <= max_gap_frames + 1:
+        step_count = int(round(frame_gap / stride))
+        if 1 < step_count <= max_gap_frames + 1:
             dt = next_pt.time_s - prev_pt.time_s
-            for step in range(1, frame_gap):
-                alpha = step / frame_gap
-                frame_idx = prev_pt.frame_index + step
+            for step in range(1, step_count):
+                alpha = step / step_count
+                frame_idx = prev_pt.frame_index + step * stride
                 time_s = prev_pt.time_s + (dt * alpha if dt > 0 else step / max(fps, 1e-6))
                 result.append(
                     ShuttlePoint(
@@ -1030,14 +1058,15 @@ def track_video_shuttle(
     *,
     device: str | None = None,
     court_path: Path | None = None,
-    stride: int = 1,
+    stride: int = 0,
     threshold: float = 0.5,
     batch_size: int = 4,
     interpolate_max_gap: int = 4,
+    progress_every_s: float = 30.0,
 ) -> dict[str, Any]:
     """Run TrackNetV3 on GPU over a video and return JSON-serializable shuttle observations & rallies."""
-    if stride < 1:
-        raise ValueError("stride must be positive")
+    if stride < 0:
+        raise ValueError("stride must be nonnegative (0 = auto ~30fps)")
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     t_start = time.perf_counter()
@@ -1045,109 +1074,160 @@ def track_video_shuttle(
     seq_len = int(model_meta["seq_len"])
     bg_mode = str(model_meta["bg_mode"])
     resolved_device = str(model_meta["device"])
+    use_cuda_fp16 = resolved_device.startswith("cuda")
     t_loaded = time.perf_counter()
 
-    bg_tensor = compute_median_background(video_path) if bg_mode == "concat" else None
+    bg_np = compute_median_background(video_path) if bg_mode == "concat" else None
+    bg_gpu = torch.from_numpy(bg_np).to(resolved_device, dtype=torch.float32) if bg_np is not None else None
+    t_bg = time.perf_counter()
 
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        capture.release()
-        raise ValueError(f"Cannot open video for TrackNetV3: {video_path}")
-    try:
-        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = float(capture.get(cv2.CAP_PROP_FPS))
-        if fps <= 0:
-            raise ValueError(f"Video has invalid FPS: {video_path}")
+    reader = open_video(str(video_path), resolved_device)
+    width = reader.info.width
+    height = reader.info.height
+    fps = float(reader.info.fps)
+    if fps <= 0:
+        raise ValueError(f"Video has invalid FPS: {video_path}")
+    effective_stride = resolve_shuttle_stride(fps, stride)
+    court_polygon = load_polygon(court_path, width, height) if court_path else None
+    net_segment = load_net(court_path, width, height) if court_path else None
+    print(
+        f"shuttle  device {resolved_device}; decoder {type(reader).__name__}; "
+        f"stride {effective_stride} ({fps / effective_stride:.1f} fps); "
+        f"batch {batch_size}; precision {'fp16' if use_cuda_fp16 else 'fp32'}",
+        flush=True,
+    )
 
-        court_polygon = load_polygon(court_path, width, height) if court_path else None
-        net_segment = load_net(court_path, width, height) if court_path else None
+    direct_points: list[ShuttlePoint] = []
+    pending_windows: list[tuple[list[tuple[int, float]], torch.Tensor]] = []
+    buf_meta: list[tuple[int, float]] = []
+    buf_imgs: list[torch.Tensor] = []
+    inference_s = 0.0
+    postprocess_s = 0.0
+    decode_s = 0.0
+    resize_s = 0.0
+    batches_run = 0
+    sampled_count = 0
+    next_progress_s = progress_every_s if progress_every_s > 0 else math.inf
 
-        direct_points: list[ShuttlePoint] = []
-        pending_windows: list[tuple[list[tuple[int, float]], np.ndarray]] = []
-        buf_meta: list[tuple[int, float]] = []
-        buf_imgs: list[np.ndarray] = []
-        frame_index = 0
-        first_ms: float | None = None
-        inference_s = 0.0
-        batches_run = 0
+    def _sync_gpu() -> None:
+        if use_cuda_fp16:
+            torch.cuda.synchronize(resolved_device)
 
-        def flush_windows() -> None:
-            nonlocal inference_s, batches_run
-            if not pending_windows:
-                return
-            x_np = np.stack([item[1] for item in pending_windows], axis=0)
-            x_t = torch.from_numpy(x_np).to(resolved_device, dtype=torch.float32)
-            t0 = time.perf_counter()
-            with torch.inference_mode():
-                preds = model(x_t).detach().cpu().numpy()
-            inference_s += time.perf_counter() - t0
-            batches_run += 1
-            for (meta_seq, _), heatmaps in zip(pending_windows, preds):
-                for (f_idx, f_time), hm in zip(meta_seq, heatmaps[: len(meta_seq)]):
-                    found, px, py, conf = extract_heatmap_peak(
-                        hm,
-                        src_width=width,
-                        src_height=height,
-                        threshold=threshold,
-                    )
-                    if found:
-                        direct_points.append(
-                            ShuttlePoint(
-                                frame_index=f_idx,
-                                time_s=round(f_time, 6),
-                                x=round(px, 2),
-                                y=round(py, 2),
-                                visibility=1,
-                                confidence=round(conf, 4),
-                                observation_kind="observed",
-                            )
+    def flush_windows() -> None:
+        nonlocal inference_s, postprocess_s, batches_run
+        if not pending_windows:
+            return
+        x_t = torch.stack([item[1] for item in pending_windows], dim=0)
+        _sync_gpu()
+        t0 = time.perf_counter()
+        autocast_ctx = (
+            torch.autocast(device_type="cuda", dtype=torch.float16) if use_cuda_fp16 else nullcontext()
+        )
+        with torch.inference_mode(), autocast_ctx:
+            preds = model(x_t)
+        # Pre-filter empty heatmaps on GPU so only frames containing a peak >= threshold copy to CPU.
+        peak_vals = preds.amax(dim=(2, 3))
+        hit_coords = torch.nonzero(peak_vals >= threshold, as_tuple=False).cpu().tolist()
+        hit_heatmaps = None
+        if hit_coords:
+            b_idx = [b for b, _ in hit_coords]
+            s_idx = [s for _, s in hit_coords]
+            hit_heatmaps = preds[b_idx, s_idx].to(dtype=torch.float32).cpu().numpy()
+        _sync_gpu()
+        inference_s += time.perf_counter() - t0
+        batches_run += 1
+
+        if hit_heatmaps is not None:
+            t_post = time.perf_counter()
+            for (b, s), hm in zip(hit_coords, hit_heatmaps):
+                meta_seq = pending_windows[b][0]
+                if s >= len(meta_seq):
+                    continue
+                f_idx, f_time = meta_seq[s]
+                found, px, py, conf = extract_heatmap_peak(
+                    hm,
+                    src_width=width,
+                    src_height=height,
+                    threshold=threshold,
+                )
+                if found:
+                    direct_points.append(
+                        ShuttlePoint(
+                            frame_index=f_idx,
+                            time_s=round(f_time, 6),
+                            x=round(px, 2),
+                            y=round(py, 2),
+                            visibility=1,
+                            confidence=round(conf, 4),
+                            observation_kind="observed",
                         )
-            pending_windows.clear()
+                    )
+            postprocess_s += time.perf_counter() - t_post
+        pending_windows.clear()
 
-        def enqueue_sequence(meta_seq: list[tuple[int, float]], imgs_seq: list[np.ndarray]) -> None:
-            padded_imgs = list(imgs_seq)
-            while len(padded_imgs) < seq_len:
-                padded_imgs.append(padded_imgs[-1])
-            channels = [bg_tensor] if bg_tensor is not None else []
-            channels.extend(padded_imgs)
-            stacked = np.concatenate(channels, axis=0)
-            pending_windows.append((list(meta_seq), stacked))
-            if len(pending_windows) >= batch_size:
-                flush_windows()
+    def enqueue_sequence(meta_seq: list[tuple[int, float]], imgs_seq: list[torch.Tensor]) -> None:
+        padded_imgs = list(imgs_seq)
+        while len(padded_imgs) < seq_len:
+            padded_imgs.append(padded_imgs[-1])
+        channels = [bg_gpu] if bg_gpu is not None else []
+        channels.extend(padded_imgs)
+        stacked = torch.cat(channels, dim=0)
+        pending_windows.append((list(meta_seq), stacked))
+        if len(pending_windows) >= batch_size:
+            flush_windows()
 
-        while capture.grab():
-            idx = frame_index
-            frame_index += 1
-            if idx % stride:
-                continue
-            ok, bgr = capture.retrieve()
-            if not ok:
-                break
-            pts_ms = capture.get(cv2.CAP_PROP_POS_MSEC)
-            if first_ms is None:
-                first_ms = pts_ms
-            time_s = max(0.0, (pts_ms - first_ms) / 1000.0)
-            rgb = cv2.cvtColor(cv2.resize(bgr, (TRACKNET_WIDTH, TRACKNET_HEIGHT)), cv2.COLOR_BGR2RGB)
-            chw = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))
-            buf_meta.append((idx, time_s))
-            buf_imgs.append(chw)
+    try:
+        t_dec = time.perf_counter()
+        for frame in reader.frames(stride=effective_stride):
+            decode_s += time.perf_counter() - t_dec
+            t_res = time.perf_counter()
+            chw = frame.rgb.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32) * (1.0 / 255.0)
+            resized = F.interpolate(
+                chw,
+                size=(TRACKNET_HEIGHT, TRACKNET_WIDTH),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+            resize_s += time.perf_counter() - t_res
+            buf_meta.append((frame.index, frame.time_s))
+            buf_imgs.append(resized)
+            sampled_count += 1
             if len(buf_meta) == seq_len:
                 enqueue_sequence(buf_meta, buf_imgs)
                 buf_meta.clear()
                 buf_imgs.clear()
+            if frame.time_s >= next_progress_s:
+                print(
+                    f"progress shuttle {frame.time_s:.1f} s of video, {sampled_count} sampled frames, "
+                    f"{time.perf_counter() - t_start:.1f} s elapsed",
+                    flush=True,
+                )
+                next_progress_s = frame.time_s + progress_every_s
+            t_dec = time.perf_counter()
         if buf_meta:
             enqueue_sequence(buf_meta, buf_imgs)
         flush_windows()
     finally:
-        capture.release()
+        pending_windows.clear()
+        buf_imgs.clear()
+        del model
+        if bg_gpu is not None:
+            del bg_gpu
+        if use_cuda_fp16:
+            torch.cuda.empty_cache()
 
+    frame_index = reader.frames_decoded
     duration_s = frame_index / fps if frame_index > 0 else 0.0
     in_court_direct, excluded_outside_court = filter_points_to_court_volume(direct_points, court_polygon)
     frame_diag = math.hypot(max(width, 1), max(height, 1))
     active_direct = _filter_static_shuttle_points(in_court_direct, frame_diag=frame_diag)
     excluded_static = len(in_court_direct) - len(active_direct)
-    all_points = interpolate_short_gaps(direct_points, max_gap_frames=interpolate_max_gap, fps=fps / stride)
+    all_points = interpolate_short_gaps(
+        direct_points,
+        max_gap_frames=interpolate_max_gap,
+        fps=fps / effective_stride,
+        stride=effective_stride,
+    )
     hits, rallies = detect_shuttle_rallies(
         all_points,
         duration_s,
@@ -1168,18 +1248,25 @@ def track_video_shuttle(
             "bg_mode": bg_mode,
             "input_size": [TRACKNET_WIDTH, TRACKNET_HEIGHT],
             "device": resolved_device,
+            "decoder": type(reader).__name__,
+            "precision": "fp16" if use_cuda_fp16 else "fp32",
         },
         "width": width,
         "height": height,
         "fps": fps,
         "frames": frame_index,
-        "stride": stride,
+        "stride": effective_stride,
+        "requested_stride": stride,
         "duration_s": round(duration_s, 4),
         "court_polygon": court_polygon,
         "net": net_segment,
         "timing": {
             "load_s": round(t_loaded - t_start, 4),
+            "background_s": round(t_bg - t_loaded, 4),
+            "decode_s": round(decode_s, 4),
+            "resize_s": round(resize_s, 4),
             "inference_s": round(inference_s, 4),
+            "postprocess_s": round(postprocess_s, 4),
             "total_s": round(total_s, 4),
             "batches": batches_run,
         },
@@ -1275,14 +1362,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--court", type=Path, help="optional court.json with polygon and net segment")
     parser.add_argument("--device", help="GPU device (cuda:0 or mps; default: auto)")
-    parser.add_argument("--stride", type=int, default=1, help="frame stride (default: 1 for full shuttle continuity)")
+    parser.add_argument("--stride", type=int, default=0, help="frame stride (0 = auto ~30fps matching TrackNetV3 training rate)")
     parser.add_argument("--threshold", type=float, default=0.5, help="heatmap peak probability threshold in (0, 1]")
     parser.add_argument("--batch-size", type=int, default=4, help="TrackNetV3 sequence batch size")
     parser.add_argument("--interpolate-gap", type=int, default=4, help="max missing frames to interpolate for continuity")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/shuttle"))
     args = parser.parse_args(argv)
-    if args.stride < 1 or args.batch_size < 1 or args.interpolate_gap < 0:
-        parser.error("--stride and --batch-size must be positive; --interpolate-gap nonnegative")
+    if args.stride < 0 or args.batch_size < 1 or args.interpolate_gap < 0:
+        parser.error("--stride and --interpolate-gap must be nonnegative; --batch-size positive")
     if not math.isfinite(args.threshold) or not 0 < args.threshold <= 1:
         parser.error("--threshold must be in (0, 1]")
 
