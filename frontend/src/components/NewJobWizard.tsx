@@ -10,6 +10,7 @@ import type {
   CourtConfig,
   JobRecord,
   MeResponse,
+  StartJobPayload,
   WorkerTargetOption,
   WorkersResponse,
 } from "../types";
@@ -50,14 +51,14 @@ export function NewJobWizard({
   const [detailBackend, setDetailBackend] = useState<"yoloe" | "sam3" | "none">("sam3");
   const [target, setTarget] = useState<WorkerTargetOption>(me.default_target);
 
-  // Advanced highlight-plays parameters (0 = auto duration-proportional)
+  // Advanced highlight-plays parameters stored as raw strings so users can clear or type "-1".
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [maxHighlights, setMaxHighlights] = useState(0);
-  const [highlightBudget, setHighlightBudget] = useState(0);
-  const [maxCandidateClips, setMaxCandidateClips] = useState(0);
-  const [motionBefore, setMotionBefore] = useState(12);
-  const [motionAfter, setMotionAfter] = useState(8);
-  const [seedPercentile, setSeedPercentile] = useState(95);
+  const [maxHighlightsInput, setMaxHighlightsInput] = useState("0");
+  const [highlightBudgetInput, setHighlightBudgetInput] = useState("0");
+  const [maxCandidateClipsInput, setMaxCandidateClipsInput] = useState("0");
+  const [motionBeforeInput, setMotionBeforeInput] = useState("12");
+  const [motionAfterInput, setMotionAfterInput] = useState("8");
+  const [seedPercentileInput, setSeedPercentileInput] = useState("95");
 
   const [draftJob, setDraftJob] = useState<JobRecord | null>(null);
   const [courtConfig, setCourtConfig] = useState<CourtConfig | null>(null);
@@ -133,25 +134,47 @@ export function NewJobWizard({
     }
   }
 
+  function parseBoundedNumber(
+    raw: string,
+    label: string,
+    min: number,
+    max: number,
+    integer: boolean,
+  ): number {
+    const trimmed = raw.trim();
+    const parsed = trimmed === "" ? Number.NaN : Number(trimmed);
+    if (!Number.isFinite(parsed) || (integer && !Number.isInteger(parsed)) || parsed < min || parsed > max) {
+      throw new Error(`${label} 값은 ${min}~${max} 범위의 ${integer ? "정수" : "숫자"}여야 합니다.`);
+    }
+    return parsed;
+  }
+
   async function handleStartAnalysis() {
     if (!activeJob) return;
     if (!courtConfig) {
       setError("유효한 코트 4꼭짓점을 먼저 지정해 주세요.");
       return;
     }
+    let payload: StartJobPayload;
+    try {
+      payload = {
+        court: courtConfig,
+        target,
+        max_highlights: parseBoundedNumber(maxHighlightsInput, "추천 클립 수", 0, 50, true),
+        highlight_budget: parseBoundedNumber(highlightBudgetInput, "추천 예산 초", 0, 1200, false),
+        max_candidate_clips: parseBoundedNumber(maxCandidateClipsInput, "후보 장면 풀", -1, 120, true),
+        motion_before: parseBoundedNumber(motionBeforeInput, "앞 맥락 최대", 1, 60, false),
+        motion_after: parseBoundedNumber(motionAfterInput, "뒤 맥락 최대", 1, 60, false),
+        seed_percentile: parseBoundedNumber(seedPercentileInput, "움직임 기준 백분위", 50, 99, false),
+      };
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "하이라이트 옵션 값을 확인해 주세요.");
+      return;
+    }
     setError(null);
     setBusyPhase("워커에 하이라이트 추출 작업을 제출하는 중...");
     try {
-      const started = await startJob(activeJob.id, {
-        court: courtConfig,
-        target,
-        max_highlights: maxHighlights,
-        highlight_budget: highlightBudget,
-        max_candidate_clips: maxCandidateClips,
-        motion_before: motionBefore,
-        motion_after: motionAfter,
-        seed_percentile: seedPercentile,
-      });
+      const started = await startJob(activeJob.id, payload);
       onJobUpdated(started);
       setDraftJob(null);
       onClearResume();
@@ -171,6 +194,71 @@ export function NewJobWizard({
     setCourtConfig(null);
     setError(null);
   }
+
+  const advancedOptionsGrid = showAdvanced ? (
+    <div className="advanced-grid">
+      <label className="field">
+        <span>추천 클립 수 (0=길이 비례)</span>
+        <input
+          type="number"
+          min={0}
+          max={50}
+          value={maxHighlightsInput}
+          onChange={(e) => setMaxHighlightsInput(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>추천 예산 초 (0=영상 20%)</span>
+        <input
+          type="number"
+          min={0}
+          max={1200}
+          value={highlightBudgetInput}
+          onChange={(e) => setHighlightBudgetInput(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>후보 장면 풀 (0=분당 4개, -1=추천만)</span>
+        <input
+          type="number"
+          min={-1}
+          max={120}
+          value={maxCandidateClipsInput}
+          onChange={(e) => setMaxCandidateClipsInput(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>앞 맥락 최대 (초)</span>
+        <input
+          type="number"
+          min={1}
+          max={60}
+          value={motionBeforeInput}
+          onChange={(e) => setMotionBeforeInput(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>뒤 맥락 최대 (초)</span>
+        <input
+          type="number"
+          min={1}
+          max={60}
+          value={motionAfterInput}
+          onChange={(e) => setMotionAfterInput(e.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>움직임 기준 백분위</span>
+        <input
+          type="number"
+          min={50}
+          max={99}
+          value={seedPercentileInput}
+          onChange={(e) => setSeedPercentileInput(e.target.value)}
+        />
+      </label>
+    </div>
+  ) : null;
 
   return (
     <section className="card">
@@ -304,70 +392,7 @@ export function NewJobWizard({
             </button>
           </div>
 
-          {showAdvanced && (
-            <div className="advanced-grid">
-              <label className="field">
-                <span>추천 클립 수 (0=길이 비례)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={50}
-                  value={maxHighlights}
-                  onChange={(e) => setMaxHighlights(Number(e.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>추천 예산 초 (0=영상 20%)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={1200}
-                  value={highlightBudget}
-                  onChange={(e) => setHighlightBudget(Number(e.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>후보 장면 풀 (0=분당 4개)</span>
-                <input
-                  type="number"
-                  min={-1}
-                  max={120}
-                  value={maxCandidateClips}
-                  onChange={(e) => setMaxCandidateClips(Number(e.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>앞 맥락 최대 (초)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={motionBefore}
-                  onChange={(e) => setMotionBefore(Number(e.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>뒤 맥락 최대 (초)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={motionAfter}
-                  onChange={(e) => setMotionAfter(Number(e.target.value))}
-                />
-              </label>
-              <label className="field">
-                <span>움직임 기준 백분위</span>
-                <input
-                  type="number"
-                  min={50}
-                  max={99}
-                  value={seedPercentile}
-                  onChange={(e) => setSeedPercentile(Number(e.target.value))}
-                />
-              </label>
-            </div>
-          )}
+          {advancedOptionsGrid}
 
           {busyPhase && (
             <div className="progress-box">
@@ -417,6 +442,14 @@ export function NewJobWizard({
 
             <button
               type="button"
+              className="btn-link"
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              {showAdvanced ? "하이라이트 옵션 닫기" : "하이라이트 길이·개수 옵션"}
+            </button>
+
+            <button
+              type="button"
               className="btn-primary"
               disabled={!courtConfig || Boolean(busyPhase)}
               onClick={handleStartAnalysis}
@@ -424,6 +457,8 @@ export function NewJobWizard({
               {busyPhase ?? "하이라이트 추출 시작"}
             </button>
           </div>
+
+          {advancedOptionsGrid}
         </div>
       )}
     </section>

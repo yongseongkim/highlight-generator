@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import threading
 from typing import Any, Protocol
 
 from app.models import ACTIVE_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord, utcnow
@@ -21,6 +22,8 @@ class JobRepository(Protocol):
     def list_jobs(self, *, requester_email: str | None = None, limit: int = 50) -> list[JobRecord]: ...
 
     def update_job(self, job_id: str, **fields: Any) -> JobRecord: ...
+
+    def upsert_custom_reel(self, job_id: str, reel_entry: dict[str, Any], *, max_items: int = 20) -> JobRecord: ...
 
     def count_active_jobs(self) -> int: ...
 
@@ -54,6 +57,7 @@ class InMemoryJobRepository:
     def __init__(self) -> None:
         self._jobs: dict[str, JobRecord] = {}
         self._heartbeats: dict[str, WorkerHeartbeatRecord] = {}
+        self._lock = threading.Lock()
 
     def init_schema(self) -> None:
         return
@@ -81,17 +85,35 @@ class InMemoryJobRepository:
         return [deepcopy(j) for j in items[:limit]]
 
     def update_job(self, job_id: str, **fields: Any) -> JobRecord:
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise KeyError(f"Job not found: {job_id}")
-        for key, value in fields.items():
-            if not hasattr(job, key):
-                raise AttributeError(f"Unknown JobRecord field: {key}")
-            if key == "status" and not isinstance(value, JobStatus):
-                value = JobStatus(value)
-            setattr(job, key, deepcopy(value))
-        job.updated_at = utcnow()
-        return deepcopy(job)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"Job not found: {job_id}")
+            for key, value in fields.items():
+                if not hasattr(job, key):
+                    raise AttributeError(f"Unknown JobRecord field: {key}")
+                if key == "status" and not isinstance(value, JobStatus):
+                    value = JobStatus(value)
+                setattr(job, key, deepcopy(value))
+            job.updated_at = utcnow()
+            return deepcopy(job)
+
+    def upsert_custom_reel(self, job_id: str, reel_entry: dict[str, Any], *, max_items: int = 20) -> JobRecord:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"Job not found: {job_id}")
+            updated_result = dict(job.publish_result or {})
+            existing = [
+                item
+                for item in (updated_result.get("custom_reels") or [])
+                if isinstance(item, dict) and item.get("id") != reel_entry.get("id")
+            ]
+            existing.insert(0, deepcopy(reel_entry))
+            updated_result["custom_reels"] = existing[:max_items]
+            job.publish_result = updated_result
+            job.updated_at = utcnow()
+            return deepcopy(job)
 
     def count_active_jobs(self) -> int:
         return sum(1 for j in self._jobs.values() if j.status in ACTIVE_JOB_STATUSES)

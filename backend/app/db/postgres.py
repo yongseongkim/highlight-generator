@@ -220,6 +220,31 @@ class PostgresJobRepository:
             raise KeyError(f"Job not found: {job_id}")
         return _row_to_job(row)
 
+    def upsert_custom_reel(self, job_id: str, reel_entry: dict[str, Any], *, max_items: int = 20) -> JobRecord:
+        """Atomically prepend/deduplicate a custom reel entry inside a row-locked transaction."""
+        select_sql = "SELECT publish_result FROM jobs WHERE id = %s FOR UPDATE"
+        update_sql = f"UPDATE jobs SET publish_result = %s, updated_at = NOW() WHERE id = %s RETURNING {_SELECT_JOB_COLUMNS}"
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(select_sql, (job_id,))
+                current = cur.fetchone()
+                if current is None:
+                    raise KeyError(f"Job not found: {job_id}")
+                updated_result = dict(current[0] or {})
+                existing = [
+                    item
+                    for item in (updated_result.get("custom_reels") or [])
+                    if isinstance(item, dict) and item.get("id") != reel_entry.get("id")
+                ]
+                existing.insert(0, dict(reel_entry))
+                updated_result["custom_reels"] = existing[:max_items]
+                cur.execute(update_sql, (_wrap_jsonb(updated_result), job_id))
+                row = cur.fetchone()
+            conn.commit()
+        if row is None:
+            raise KeyError(f"Job not found: {job_id}")
+        return _row_to_job(row)
+
     def count_active_jobs(self) -> int:
         statuses = [str(s) for s in ACTIVE_JOB_STATUSES]
         sql = "SELECT COUNT(*) FROM jobs WHERE status = ANY(%s)"

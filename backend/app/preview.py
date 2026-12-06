@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable
 
 from app.config import REPO_ROOT
@@ -16,6 +17,11 @@ if str(REPO_ROOT) not in sys.path:
 from worker.packaging import validate_court_config  # noqa: E402
 
 CommandRunner = Callable[[list[str]], None]
+DEFAULT_FFMPEG_TIMEOUT_S = 180.0
+
+
+class FfmpegUnavailableError(RuntimeError):
+    """Raised when ffmpeg is not installed on the backend host."""
 
 
 def validate_court_payload(config: Any) -> dict[str, Any]:
@@ -27,11 +33,22 @@ def resolve_ffmpeg_binary() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    raise FileNotFoundError("ffmpeg not found on PATH; install ffmpeg for court preview extraction")
+    raise FfmpegUnavailableError("ffmpeg not found on PATH; install ffmpeg for preview and reel concatenation")
 
 
-def _default_run(cmd: list[str]) -> None:
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def _default_run(cmd: list[str], *, timeout_s: float = DEFAULT_FFMPEG_TIMEOUT_S) -> None:
+    proc = subprocess.run(
+        cmd,
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        summary = detail[-1][:240] if detail else f"exit code {proc.returncode}"
+        raise RuntimeError(f"ffmpeg failed ({summary})")
 
 
 def extract_preview_frame(
@@ -82,31 +99,44 @@ def concat_clips_to_reel(
     """Losslessly concatenate already-encoded 720p30 H.264/AAC clips via FFmpeg concat demuxer."""
     if not clip_paths:
         raise ValueError("clip_paths must contain at least one clip")
+    resolved_clips: list[str] = []
     for path in clip_paths:
         if not path.is_file():
-            raise FileNotFoundError(f"Clip file not found for reel concatenation: {path}")
+            raise FileNotFoundError(f"Clip file not found for reel concatenation: {path.name}")
+        resolved = str(path.resolve())
+        if "\n" in resolved or "\r" in resolved:
+            raise ValueError("Clip path contains unsupported control characters")
+        resolved_clips.append(resolved)
     binary = ffmpeg_bin or resolve_ffmpeg_binary()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    listing = out_mp4.with_suffix(".concat.txt")
-    tmp_mp4 = out_mp4.with_suffix(".part.mp4")
+
+    # Use a private temp dir for the concat listing (never inside web-served plays/)
+    # and a unique sibling temp MP4 for collision-free atomic replacement under concurrent requests.
+    tmp_handle = tempfile.NamedTemporaryFile(
+        prefix=f".{out_mp4.stem}.",
+        suffix=".part.mp4",
+        dir=str(out_mp4.parent),
+        delete=False,
+    )
+    tmp_mp4 = Path(tmp_handle.name)
+    tmp_handle.close()
     try:
-        lines = []
-        for clip in clip_paths:
-            escaped = str(clip.resolve()).replace("'", "'\\''")
-            lines.append(f"file '{escaped}'\n")
-        listing.write_text("".join(lines), encoding="utf-8")
-        cmd = [
-            binary,
-            "-y",
-            "-loglevel", "error",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(listing),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(tmp_mp4),
-        ]
-        command_runner(cmd)
+        with tempfile.TemporaryDirectory(prefix="hl_concat_") as list_dir:
+            listing = Path(list_dir) / "concat.txt"
+            lines = [f"file '{resolved.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n" for resolved in resolved_clips]
+            listing.write_text("".join(lines), encoding="utf-8")
+            cmd = [
+                binary,
+                "-y",
+                "-loglevel", "error",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(listing),
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(tmp_mp4),
+            ]
+            command_runner(cmd)
         if not tmp_mp4.is_file() or tmp_mp4.stat().st_size <= 0:
             raise RuntimeError("ffmpeg did not produce a non-empty custom reel MP4")
         tmp_mp4.replace(out_mp4)
@@ -114,5 +144,3 @@ def concat_clips_to_reel(
     except Exception:
         tmp_mp4.unlink(missing_ok=True)
         raise
-    finally:
-        listing.unlink(missing_ok=True)

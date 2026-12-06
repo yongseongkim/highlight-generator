@@ -107,6 +107,17 @@ def sanitize_video_name(raw_name: str) -> str:
     return f"{stem}{ext}"
 
 
+def resolve_shuttle_model_path(raw: str | None, *, models_dir: Path) -> Path | None:
+    """Resolve TrackNetV3 checkpoint path: auto-discover when unset, disable on empty/none/off/false."""
+    if raw is not None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in {"none", "off", "false"}:
+            return None
+        return Path(cleaned)
+    candidate = models_dir / "tracknetv3.pt"
+    return candidate if candidate.is_file() else None
+
+
 def _resolve_default_models_dir(env: Mapping[str, str]) -> Path:
     configured = env.get("HIGHLIGHT_MODELS_DIR", "").strip()
     if configured:
@@ -176,17 +187,7 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
     parser.add_argument("--pose-model", type=Path, default=Path(environ.get("POSE_MODEL", str(models_dir / "yolo11s-pose.pt"))))
     parser.add_argument("--yoloe-model", type=Path, default=Path(environ.get("YOLOE_MODEL", str(models_dir / "yoloe-11s-seg.pt"))))
     parser.add_argument("--sam-model", type=Path, default=Path(environ.get("SAM_MODEL", str(models_dir / "sam3.pt"))))
-    shuttle_env = environ.get("SHUTTLE_MODEL")
-    if shuttle_env is not None:
-        cleaned_shuttle = shuttle_env.strip()
-        default_shuttle_model: Path | None = (
-            None
-            if (not cleaned_shuttle or cleaned_shuttle.lower() in {"none", "off", "false"})
-            else Path(cleaned_shuttle)
-        )
-    else:
-        candidate_shuttle = models_dir / "tracknetv3.pt"
-        default_shuttle_model = candidate_shuttle if candidate_shuttle.is_file() else None
+    default_shuttle_model = resolve_shuttle_model_path(environ.get("SHUTTLE_MODEL"), models_dir=models_dir)
     parser.add_argument("--shuttle-model", type=Path, default=default_shuttle_model)
     parser.add_argument(
         "--no-shuttle",

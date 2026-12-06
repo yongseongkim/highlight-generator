@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -474,9 +475,68 @@ class GoogleDrivePublisherTests(unittest.TestCase):
             custom = pub.build_custom_reel(job, ["c03", "c02"], order="chronological", reel_builder=fake_builder)
             self.assertEqual(custom["candidate_ids"], ["c02", "c03"])
             self.assertEqual(custom["clip_count"], 2)
-            self.assertEqual(len(downloaded_ids), 2)
+            self.assertEqual(stitched_names, ["001.mp4", "002.mp4"])
+            by_id = {c["id"]: c["file_id"] for c in result["candidates"]}
+            self.assertEqual(downloaded_ids, [by_id["c02"], by_id["c03"]])
             self.assertEqual(uploaded_parents[f"custom_reel_{custom['id']}.mp4"], "folder-match")
             self.assertTrue(custom["reel_url"].startswith("https://drive.google.com/file/d/"))
+
+            # Idempotency: repeating the exact same selection reuses existing custom reel without re-uploading.
+            job.publish_result["custom_reels"] = [custom]
+            prior_downloads = len(downloaded_ids)
+            prior_uploads = counter[0]
+            reused = pub.build_custom_reel(job, ["c02", "c03"], order="chronological", reel_builder=fake_builder)
+            self.assertEqual(reused["file_id"], custom["file_id"])
+            self.assertEqual(len(downloaded_ids), prior_downloads)
+            self.assertEqual(counter[0], prior_uploads)
+
+    def test_drive_publisher_blocks_manifest_path_traversal(self) -> None:
+        settings = Settings.from_env({
+            "OWNER_EMAIL": "owner@example.com",
+            "PUBLISHER_MODE": "gdrive",
+            "GDRIVE_CLIENT_ID": "gd-cid",
+            "GDRIVE_CLIENT_SECRET": "gd-csec",
+            "GDRIVE_REFRESH_TOKEN": "gd-refresh",
+            "GDRIVE_ROOT_FOLDER_ID": "root-folder-123",
+        })
+        uploaded: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "oauth2.googleapis.com/token" in url:
+                return httpx.Response(200, json={"access_token": "drive-tok"})
+            if "drive/v3/files" in url and request.method == "POST":
+                return httpx.Response(200, json={"id": "folder-match", "webViewLink": "https://drive.google.com/drive/folders/folder-match"})
+            uploaded.append(url)
+            return httpx.Response(200, json={"id": "file-x", "webViewLink": "https://drive.google.com/file/d/file-x/view"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        pub = GoogleDrivePublisher(settings, http_client=client)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "secret.env"
+            secret.write_text("TOP_SECRET=1", encoding="utf-8")
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "worker_manifest.json").write_text(
+                json.dumps({"files": [{"path": "../../secret.env"}]}),
+                encoding="utf-8",
+            )
+            tar_path = root / "result.tar"
+            with tarfile.open(tar_path, "w") as archive:
+                archive.add(stage / "worker_manifest.json", arcname="worker_manifest.json")
+
+            job = JobRecord(
+                id="job-traversal",
+                requester_email="owner@example.com",
+                title="Bad Manifest",
+                source_type="upload",
+                video_name="match.mp4",
+            )
+            with self.assertRaises(ValueError):
+                pub.publish(job, tar_path, root / "work")
+            self.assertEqual(uploaded, [])
 
 
 class BackendApiEndToEndTests(unittest.TestCase):
@@ -722,14 +782,31 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertIn("console.log('ok')", asset.text)
 
     def test_api_and_model_defaults_match_shared_worker_contracts(self) -> None:
-        from app.main import CreateJobRequest
-        from worker.contracts import DEFAULT_DETAIL_BACKEND, DEFAULT_SPORT, WORKER_DETAIL_BACKENDS
+        from app.main import BuildCustomReelRequest, CreateJobRequest, StartJobRequest
+        from worker.contracts import (
+            DEFAULT_DETAIL_BACKEND,
+            DEFAULT_HIGHLIGHT_BUDGET_S,
+            DEFAULT_MAX_CANDIDATE_CLIPS,
+            DEFAULT_MAX_HIGHLIGHTS,
+            DEFAULT_SPORT,
+            MAX_CANDIDATE_CLIPS,
+            WORKER_DETAIL_BACKENDS,
+        )
 
         req = CreateJobRequest()
         self.assertEqual(req.sport, DEFAULT_SPORT)
         self.assertEqual(req.detail_backend, DEFAULT_DETAIL_BACKEND)
         for backend in WORKER_DETAIL_BACKENDS:
             self.assertEqual(CreateJobRequest(detail_backend=backend).detail_backend, backend)
+
+        start_req = StartJobRequest(court=VALID_COURT)
+        self.assertEqual(start_req.max_highlights, DEFAULT_MAX_HIGHLIGHTS)
+        self.assertEqual(start_req.highlight_budget, DEFAULT_HIGHLIGHT_BUDGET_S)
+        self.assertEqual(start_req.max_candidate_clips, DEFAULT_MAX_CANDIDATE_CLIPS)
+        self.assertEqual(BuildCustomReelRequest(candidate_ids=["c001"]).candidate_ids, ["c001"])
+        with self.assertRaises(Exception):
+            BuildCustomReelRequest(candidate_ids=["x" * 100])
+        self.assertEqual(MAX_CANDIDATE_CLIPS, 120)
 
         rec = JobRecord(
             id="job-contract-1",
@@ -851,6 +928,161 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertEqual(bad_id.status_code, 422)
                 dup_id = client.post(f"/api/jobs/{job_id}/reel", json={"candidate_ids": ["c01", "c01"]})
                 self.assertEqual(dup_id.status_code, 422)
+
+                # Non-DONE job returns 409
+                draft_id = client.post(
+                    "/api/jobs",
+                    json={"title": "Draft", "source_type": "upload", "video_name": "d.mp4", "detail_backend": "none"},
+                ).json()["job"]["id"]
+                not_done = client.post(f"/api/jobs/{draft_id}/reel", json={"candidate_ids": ["c01"]})
+                self.assertEqual(not_done.status_code, 409)
+
+    def test_concat_clips_to_reel_safety_cleanup_and_custom_reel_concurrency(self) -> None:
+        from app.preview import FfmpegUnavailableError, concat_clips_to_reel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip_q = root / "clip'quote.mp4"
+            clip_q.write_bytes(b"mp4-a")
+            out_mp4 = root / "plays" / "custom_reel.mp4"
+            seen_listings: list[str] = []
+
+            def fake_ffmpeg(cmd: list[str]) -> None:
+                list_path = Path(cmd[cmd.index("-i") + 1])
+                seen_listings.append(list_path.read_text(encoding="utf-8"))
+                # Listing file must NOT reside inside web-served out_mp4.parent
+                self.assertNotEqual(list_path.parent.resolve(), out_mp4.parent.resolve())
+                Path(cmd[-1]).write_bytes(b"stitched-mp4")
+
+            concat_clips_to_reel([clip_q], out_mp4, ffmpeg_bin="/usr/bin/ffmpeg", command_runner=fake_ffmpeg)
+            self.assertEqual(out_mp4.read_bytes(), b"stitched-mp4")
+            self.assertIn("'\\''quote.mp4", seen_listings[0])
+            # Zero leftover temp files in out_mp4.parent
+            self.assertEqual([p.name for p in out_mp4.parent.iterdir()], ["custom_reel.mp4"])
+
+            # Control char / newline in path must be rejected before invoking ffmpeg -safe 0.
+            bad_clip = root / "bad\nfile.mp4"
+            bad_clip.write_bytes(b"x")
+            with self.assertRaises(ValueError):
+                concat_clips_to_reel([bad_clip], out_mp4, ffmpeg_bin="/usr/bin/ffmpeg", command_runner=fake_ffmpeg)
+
+            # Missing ffmpeg raises FfmpegUnavailableError (not FileNotFoundError).
+            with patch("app.preview.shutil.which", return_value=None):
+                with self.assertRaises(FfmpegUnavailableError):
+                    concat_clips_to_reel([clip_q], out_mp4, ffmpeg_bin=None, command_runner=fake_ffmpeg)
+
+        # Repository atomic upsert_custom_reel preserves concurrent entries and deduplicates by id.
+        repo = InMemoryJobRepository()
+        rec = repo.create_job(JobRecord(
+            id="job-race",
+            requester_email="owner@example.com",
+            title="Race",
+            source_type="upload",
+            video_name="m.mp4",
+            status=JobStatus.DONE,
+            publish_result={"mode": "local", "custom_reels": []},
+        ))
+        repo.upsert_custom_reel(rec.id, {"id": "aaa", "reel_url": "/a.mp4"})
+        updated = repo.upsert_custom_reel(rec.id, {"id": "bbb", "reel_url": "/b.mp4"})
+        self.assertEqual([r["id"] for r in updated.publish_result["custom_reels"]], ["bbb", "aaa"])
+
+        # Postgres upsert_custom_reel locks the row with FOR UPDATE inside a single transaction.
+        executed_sql: list[str] = []
+
+        class FakeCursor:
+            def __init__(self) -> None:
+                self._step = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                executed_sql.append(str(sql))
+
+            def fetchone(self):
+                self._step += 1
+                if self._step == 1:
+                    return ({"mode": "local", "custom_reels": [{"id": "old"}]},)
+                return (
+                    "job-pg", "owner@example.com", "Match", "upload", None, "m.mp4", "badminton", "sam3",
+                    "auto", None, None, None, "DONE", None, None, None, None, None, [], None,
+                    {"mode": "local", "custom_reels": [{"id": "new"}, {"id": "old"}]}, None,
+                    datetime.now(timezone.utc), datetime.now(timezone.utc),
+                )
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                return None
+
+        class FakePool:
+            def connection(self):
+                return FakeConn()
+
+        pg_repo = PostgresJobRepository("postgresql://unused", pool=FakePool())
+        pg_updated = pg_repo.upsert_custom_reel("job-pg", {"id": "new"})
+        self.assertTrue(any("FOR UPDATE" in s for s in executed_sql))
+        self.assertEqual([r["id"] for r in pg_updated.publish_result["custom_reels"]], ["new", "old"])
+
+    def test_custom_reel_endpoint_enforces_acl_and_maps_missing_ffmpeg_to_503(self) -> None:
+        from app.preview import FfmpegUnavailableError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings.from_env({
+                "AUTH_MODE": "google",
+                "SESSION_SECRET": "test-secret-0123456789",
+                "ALLOWED_EMAILS": "owner@example.com,friend@example.com",
+                "OWNER_EMAIL": "owner@example.com",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "LOCAL_DATA_DIR": str(root / "data"),
+            })
+            repo = InMemoryJobRepository()
+            job = repo.create_job(JobRecord(
+                id="job-acl",
+                requester_email="owner@example.com",
+                title="ACL Match",
+                source_type="upload",
+                video_name="m.mp4",
+                status=JobStatus.DONE,
+                publish_result={
+                    "mode": "local",
+                    "candidates": [{"id": "c001", "path": "plays/clips/clip001.mp4", "play_start_s": 1.0, "duration_s": 5.0}],
+                    "custom_reels": [],
+                },
+            ))
+            clip_path = root / "data" / "published" / job.id / "plays" / "clips" / "clip001.mp4"
+            clip_path.parent.mkdir(parents=True, exist_ok=True)
+            clip_path.write_bytes(b"mp4")
+
+            def missing_ffmpeg_builder(_paths: list[Path], _out: Path) -> Path:
+                raise FfmpegUnavailableError("ffmpeg not found on PATH: /secret/server/path")
+
+            app = create_app(settings=settings, repo=repo, reel_builder=missing_ffmpeg_builder)
+            friend_cookie = create_session_token(email="friend@example.com", name="Friend", secret=settings.session_secret, ttl_s=3600)
+            owner_cookie = create_session_token(email="owner@example.com", name="Owner", secret=settings.session_secret, ttl_s=3600)
+
+            with TestClient(app) as client:
+                client.cookies.set("hl_session", friend_cookie)
+                denied = client.post(f"/api/jobs/{job.id}/reel", json={"candidate_ids": ["c001"]})
+                self.assertEqual(denied.status_code, 403)
+
+                client.cookies.set("hl_session", owner_cookie)
+                unavail = client.post(f"/api/jobs/{job.id}/reel", json={"candidate_ids": ["c001"]})
+                self.assertEqual(unavail.status_code, 503)
+                self.assertNotIn("/secret/server/path", unavail.text)
 
 
 if __name__ == "__main__":

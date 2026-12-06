@@ -135,6 +135,7 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
                         <button
                           type="button"
                           className={pickerOpen ? "btn-primary" : "btn-secondary"}
+                          aria-expanded={pickerOpen}
                           onClick={() => setExpandedJobId(pickerOpen ? null : job.id)}
                         >
                           {pickerOpen
@@ -185,7 +186,7 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
                             rel="noreferrer"
                             className="clip-link custom-reel-link"
                           >
-                            커스텀 #{idx + 1} ({reel.clip_count}개 · {formatClock(reel.duration_s)})
+                            커스텀 #{customReels.length - idx} ({reel.clip_count}개 · {formatClock(reel.duration_s)} · {reel.order === "selection" ? "선택순" : "시간순"})
                           </a>
                         ))}
                       </div>
@@ -210,6 +211,7 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
 
                     {pickerOpen && candidates.length > 0 && (
                       <CandidatePicker
+                        key={job.id}
                         job={job}
                         candidates={candidates}
                         publisherMode={job.result.mode}

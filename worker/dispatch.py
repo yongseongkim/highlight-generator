@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import shlex
 import time
@@ -21,7 +22,7 @@ from worker.contracts import (
 )
 from worker.packaging import validate_court_config
 from worker.par_io import redact_url, validate_par_url
-from worker.run_job import CommandRunner, WorkerConfig, run_job, sanitize_video_name
+from worker.run_job import CommandRunner, WorkerConfig, resolve_shuttle_model_path, run_job, sanitize_video_name
 from worker.youtube import DEFAULT_YTDLP_FORMAT, validate_youtube_url
 
 VALID_TARGETS = ("local", "windows", "gcp", "tencent")
@@ -90,6 +91,12 @@ class WorkerJobSpec:
             raise ValueError(f"Unsupported detail_backend: {self.detail_backend!r}")
         if self.video_encoder not in VIDEO_ENCODERS:
             raise ValueError(f"Unsupported video_encoder: {self.video_encoder!r}")
+        if self.max_highlights < 0:
+            raise ValueError("max_highlights must be nonnegative (0 = duration-proportional auto)")
+        if not math.isfinite(self.highlight_budget) or self.highlight_budget < 0:
+            raise ValueError("highlight_budget must be finite and nonnegative (0 = duration-proportional auto)")
+        if self.max_candidate_clips < -1:
+            raise ValueError("max_candidate_clips must be >= -1 (0 = auto, -1 = recommended only)")
         validate_vlm_pair(self.vlm_api_url, self.vlm_model)
 
     def to_worker_env(self, *, target: str, device: str = "cuda:0") -> dict[str, str]:
@@ -251,7 +258,7 @@ class LocalWorkerDispatcher:
             pose_model=models_dir / "yolo11s-pose.pt",
             yoloe_model=models_dir / "yoloe-11s-seg.pt",
             sam_model=models_dir / "sam3.pt",
-            shuttle_model=Path(spec.shuttle_model) if spec.shuttle_model else None,
+            shuttle_model=resolve_shuttle_model_path(spec.shuttle_model, models_dir=models_dir),
             enable_audio=spec.enable_audio,
             pose_batch_size=spec.pose_batch_size,
             pose_tensorrt=spec.pose_tensorrt,

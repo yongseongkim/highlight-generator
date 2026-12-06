@@ -31,8 +31,20 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!resp.ok) {
     let message = `요청 실패 (HTTP ${resp.status})`;
     try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) message = body.detail;
+      const body = (await resp.json()) as {
+        detail?: string | Array<{ msg?: string; loc?: Array<string | number> }>;
+      };
+      if (typeof body.detail === "string" && body.detail) {
+        message = body.detail;
+      } else if (Array.isArray(body.detail) && body.detail.length > 0) {
+        const parts = body.detail
+          .map((item) => {
+            const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+            return loc && item.msg ? `${loc}: ${item.msg}` : item.msg ?? "";
+          })
+          .filter(Boolean);
+        if (parts.length > 0) message = parts.join(" · ");
+      }
     } catch {
       // ignore JSON parse failure on non-JSON error responses
     }
