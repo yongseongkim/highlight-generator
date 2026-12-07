@@ -19,54 +19,51 @@
 현재 `worker/`, `backend/`, `frontend/`를 모두 구현했으며, 실제 클라우드 운영 시에는 OCI 버킷 CORS·GCP 리전별 GPU 쿼터·OAuth 프로덕션 전환·`sops` 시크릿을 연결합니다.
 
 ```text
-+------------------------------------------------------------------------------------+
-| [1] frontend/  (Vite + React + TypeScript Static SPA -> frontend/dist/)            |
-|  App (Google Login / Polling) -> NewJobWizard + CourtCanvas (4-pt Court & Net)     |
-|                               -> JobList + CandidatePicker (Custom Reel Builder)   |
-+-----------------------------------------+------------------------------------------+
-                                          | Same-Origin HTTPS (/api/*, /auth/*)
-                                          | Video Upload: direct PUT (Local | OCI PAR)
-                                          v
-+------------------------------------------------------------------------------------+
-| [2] backend/  (FastAPI Control Plane -- GPU-free, sops secrets live here only)     |
-|                                                                                    |
-|  +-------------------------+  +-----------------------+  +----------------------+  |
-|  | API & Auth              |  | Preview & Custom Reel |  | PostgreSQL           |  |
-|  | app/main.py, auth.py    |  | app/preview.py        |  | app/db/postgres.py   |  |
-|  | Google OAuth allowlist  |  | ffmpeg 1-frame JPG    |  | jobs, heartbeats     |  |
-|  | Bearer token, rate cap  |  | court check, concat   |  | SKIP LOCKED claim    |  |
-|  +-------------------------+  +-----------------------+  +----------------------+  |
-|                                                                                    |
-|  +-------------------------+  +-----------------------+  +----------------------+  |
-|  | Storage Adapter         |  | Router & Reconciler   |  | Result Publisher     |  |
-|  | app/storage.py          |  | app/runner.py         |  | app/publisher.py     |  |
-|  | local disk | OCI PAR    |  | auto/explicit route   |  | safe_extract_tar     |  |
-|  | (15m/60m) + cleanup     |  | GcpJobReconciler      |  | local | Google Drive |  |
-|  +------------+------------+  +-----------+-----------+  +----------+-----------+  |
-+---------------+---------------------------+-------------------------+--------------+
-                | input/result buffer       | dispatch / poll         | publish
-                v                           v                         v
-+-------------------------+   +-----------------------------+   +--------------------+
-| Temp Buffer             |   | [3] Worker Targets          |   | Final Output       |
-| - Local Disk (dev)      |<->| - local  : root .venv GPU   |   | - Local API Files  |
-| - OCI Object Storage    |   | - windows: poll_agent ($0)  |   | - Private Google   |
-|   (short-lived PAR URL) |   | - gcp    : Spot L4 -> T4    |   |   Drive (clips/ +  |
-+-------------------------+   |   (Seoul/Tokyo/Osaka/TW)    |   |   reel + ACL)      |
-                              | - tencent: Seoul T4 Spot    |   +--------------------+
-                              +-------------+---------------+
-                                            | runs worker.run_job -> result.tar
-                                            v
-+------------------------------------------------------------------------------------+
-| [4] worker/  (worker/*.py: stdlib-only  +  worker/highlight/: CUDA/NVDEC | MPS)    |
-|                                                                                    |
-|  Input (PAR / YouTube / Local) -> Court Guard -> packaging.py (result.tar+SHA256)  |
-|     |                                                                              |
-|     +-> Stage 1 detect.py : YOLO11-pose + ByteTrack -> 0-margin Court Filter       |
-|     |                       + SAM 3 (default) / YOLOE + optional TrackNetV3        |
-|     +-> Stage 2 plays.py  : Motion Seeds / Shuttle Rally / Events + Audio DSP      |
-|     |                       + optional VLM Rerank -> Parallel H.264 Clips & Reel   |
-|     +-> Discovery CLI     : discovery*.py + fusion*.py + model_mix.py (SPEC.md)    |
-+------------------------------------------------------------------------------------+
+              Browser (Video / YouTube / 4-pt Court)
+                                 | interact
+                                 v
++-----------------------------------------------------------------+
+| WEB UI (frontend/ -> frontend/dist/)                            |
+|   App, NewJobWizard, CourtCanvas, CandidatePicker               |
++-----------------------------------------------------------------+
+                                 | request
+                                 v
++-----------------------------------------------------------------+
+| CONTROL PLANE (backend/)                                        |
+|   main.py, auth.py, preview.py, storage.py                      |
+|   runner.py (WorkerRouter, GcpJobReconciler)                    |
++-----------------------------------------------------------------+
+            | persist                          | dispatch
+            v                                  v
+       PostgreSQL          +--------------------------------------+
+ jobs, worker_heartbeats   | TARGETS (worker/dispatch.py)         |
+                           |   LocalWorkerDispatcher              |
+                           |   poll_agent.py (windows)            |
+                           |   GcpBatchDispatcher                 |
+                           |   TencentSpotDispatcher              |
+                           +--------------------------------------+
+                                               | run
+                                               v
+                           +--------------------------------------+
+                           | WORKER (worker/)                     |
+                           |   run_job.py                         |
+                           |   highlight/detect.py                |
+                           |   highlight/plays.py                 |
+                           |   packaging.py                       |
+                           +--------------------------------------+
+                                               | upload
+                                               v
+                             Local Disk / OCI Object Storage (PAR)
+                                               | read
+                                               v
++-----------------------------------------------------------------+
+| RESULT PUBLISHER (backend/app/publisher.py)                     |
+|   safe_extract_tar, LocalFolderPublisher                        |
+|   GoogleDrivePublisher                                          |
++-----------------------------------------------------------------+
+                                 | publish
+                                 v
+                Local Folder / Private Google Drive
 ```
 
 - 로컬 모드(`STORAGE_MODE=local`, `WORKER_DEFAULT_TARGET=local`): Docker PostgreSQL과 로컬 디스크·로컬 GPU(`mps`/`cuda:0`)만 사용해 클라우드 계정 없이 전체 웹 흐름을 실행합니다.

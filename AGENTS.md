@@ -16,46 +16,51 @@ Prefer `benchmark/*.md` summaries over generated logs/media, and keep run logs i
 ## Architecture
 
 ```text
-+--------------------------------------------------------------------------------------+
-| Browser  -->  frontend/ (Vite + React + TS static SPA -> frontend/dist/)             |
-|  App (auth gate) | NewJobWizard + CourtCanvas (4-pt court) | CandidatePicker         |
-+------------------------------------------+-------------------------------------------+
-                                           | Same-Origin HTTPS (/api/*, /auth/*)
-                                           | + direct PUT upload (local or OCI PAR)
-                                           v
-+--------------------------------------------------------------------------------------+
-| backend/ (FastAPI control plane -- NO PyTorch/CUDA/OpenCV; sops secrets live here)   |
-|                                                                                      |
-|  [main.py + auth.py]         [preview.py]                [db/postgres.py]            |
-|   OAuth allowlist, Bearer,    ffmpeg 1-frame JPG,         PostgreSQL jobs +          |
-|   cost guards, state API      court check, custom reel    heartbeats (SKIP LOCKED)   |
-|                                                                                      |
-|  [storage.py]                [runner.py]                 [publisher.py]              |
-|   local disk | OCI PAR        WorkerRouter +              safe_extract_tar ->        |
-|   temp buffer + cleanup       GcpJobReconciler            local folder | Drive API   |
-+---------+--------------------------------+---------------------------------+---------+
-          | PAR URLs (or local paths)      | dispatch / poll / reconcile     | publish
-          v                                v                                 v
-+-------------------+   +----------------------------------------------+   +-----------+
-| Storage Buffer    |   | Execution Targets (worker/dispatch.py)       |   | Outputs   |
-| - local disk      |<->|  local   : root .venv (MPS/CUDA, no cloud)   |   | - local   |
-| - OCI Object      |   |  windows : poll_agent outbound HTTPS ($0)    |   |   files   |
-|   Storage (PAR)   |   |  gcp     : Batch Spot (Seoul->Tokyo->Osaka-> |   | - private |
-+-------------------+   |            Taiwan L4, then Seoul/Tokyo/TW T4)|   |   Drive   |
-                        |  tencent : CVM Spot T4 (auto shutdown)       |   +-----------+
-                        +----------------------+-----------------------+
-                                               | runs worker.run_job -> result.tar
+              Browser (Video / YouTube / 4-pt Court)
+                                 | interact
+                                 v
++-----------------------------------------------------------------+
+| WEB UI (frontend/ -> frontend/dist/)                            |
+|   App, NewJobWizard, CourtCanvas, CandidatePicker               |
++-----------------------------------------------------------------+
+                                 | request
+                                 v
++-----------------------------------------------------------------+
+| CONTROL PLANE (backend/)                                        |
+|   main.py, auth.py, preview.py, storage.py                      |
+|   runner.py (WorkerRouter, GcpJobReconciler)                    |
++-----------------------------------------------------------------+
+            | persist                          | dispatch
+            v                                  v
+       PostgreSQL          +--------------------------------------+
+ jobs, worker_heartbeats   | TARGETS (worker/dispatch.py)         |
+                           |   LocalWorkerDispatcher              |
+                           |   poll_agent.py (windows)            |
+                           |   GcpBatchDispatcher                 |
+                           |   TencentSpotDispatcher              |
+                           +--------------------------------------+
+                                               | run
                                                v
-+--------------------------------------------------------------------------------------+
-| worker/  [contracts.py + worker/*.py: stdlib-only]  +  [highlight/: CUDA | MPS]      |
-|                                                                                      |
-|  run_job.py (PAR/YouTube/file, court guard, resolve_worker_python, packaging.py)     |
-|   +--> Stage 1 (detect.py): YOLO11-pose + ByteTrack + 0-margin court filter          |
-|   |                         + SAM 3 (default) / YOLOE + optional TrackNetV3          |
-|   +--> Stage 2 (plays.py) : motion seeds / shuttle rally / events + audio DSP        |
-|   |                         + optional VLM rerank -> parallel H.264 clips & reel     |
-|   +--> Discovery (SPEC.md): discovery*.py + fusion*.py + model_mix.py (CLI)          |
-+--------------------------------------------------------------------------------------+
+                           +--------------------------------------+
+                           | WORKER (worker/)                     |
+                           |   run_job.py                         |
+                           |   highlight/detect.py                |
+                           |   highlight/plays.py                 |
+                           |   packaging.py                       |
+                           +--------------------------------------+
+                                               | upload
+                                               v
+                             Local Disk / OCI Object Storage (PAR)
+                                               | read
+                                               v
++-----------------------------------------------------------------+
+| RESULT PUBLISHER (backend/app/publisher.py)                     |
+|   safe_extract_tar, LocalFolderPublisher                        |
+|   GoogleDrivePublisher                                          |
++-----------------------------------------------------------------+
+                                 | publish
+                                 v
+                Local Folder / Private Google Drive
 ```
 
 ## Repository layout
