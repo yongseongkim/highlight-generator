@@ -14,16 +14,62 @@
 
 ## 전체 시스템 구조
 
-웹 실행 계층은 로컬 머신 단독 실행과 OCI + 원격 GPU(홈 Windows PC · GCP L4 Spot · Tencent T4 Spot) 구성을 같은 코드와 UI로 지원합니다.
-현재 `worker/`, `backend/`, `frontend/`를 모두 구현했으며, 실제 클라우드 운영 시에는 OCI 버킷 CORS·GCP L4 쿼터·OAuth 프로덕션 전환·`sops` 시크릿을 연결합니다.
+웹 실행 계층은 로컬 머신 단독 실행과 OCI + 원격 GPU(홈 Windows PC · GCP 동아시아 멀티 리전 L4→T4 Spot · Tencent T4 Spot) 구성을 같은 코드와 UI로 지원합니다.
+현재 `worker/`, `backend/`, `frontend/`를 모두 구현했으며, 실제 클라우드 운영 시에는 OCI 버킷 CORS·GCP 리전별 GPU 쿼터·OAuth 프로덕션 전환·`sops` 시크릿을 연결합니다.
 
-```mermaid
-flowchart LR
-    U["브라우저 (Google 로그인 · 업로드 · 코트 4점)"] --> FE["frontend/ (정적 SPA)"]
-    FE -->|"Same-Origin API"| BE["backend/ (FastAPI · PostgreSQL · sops)"]
-    BE -->|"local / windows / gcp / tencent / auto"| WK["worker/ (분석 엔진 + 멀티 타깃 워커)"]
-    WK -->|"클립 · 합본 · 포즈 캐시"| OUT["로컬 디스크 또는 비공개 Google Drive"]
+```text
++------------------------------------------------------------------------------------+
+| [1] frontend/  (Vite + React + TypeScript Static SPA -> frontend/dist/)            |
+|  App (Google Login / Polling) -> NewJobWizard + CourtCanvas (4-pt Court & Net)     |
+|                               -> JobList + CandidatePicker (Custom Reel Builder)   |
++-----------------------------------------+------------------------------------------+
+                                          | Same-Origin HTTPS (/api/*, /auth/*)
+                                          | Video Upload: direct PUT (Local | OCI PAR)
+                                          v
++------------------------------------------------------------------------------------+
+| [2] backend/  (FastAPI Control Plane -- GPU-free, sops secrets live here only)     |
+|                                                                                    |
+|  +-------------------------+  +-----------------------+  +----------------------+  |
+|  | API & Auth              |  | Preview & Custom Reel |  | PostgreSQL           |  |
+|  | app/main.py, auth.py    |  | app/preview.py        |  | app/db/postgres.py   |  |
+|  | Google OAuth allowlist  |  | ffmpeg 1-frame JPG    |  | jobs, heartbeats     |  |
+|  | Bearer token, rate cap  |  | court check, concat   |  | SKIP LOCKED claim    |  |
+|  +-------------------------+  +-----------------------+  +----------------------+  |
+|                                                                                    |
+|  +-------------------------+  +-----------------------+  +----------------------+  |
+|  | Storage Adapter         |  | Router & Reconciler   |  | Result Publisher     |  |
+|  | app/storage.py          |  | app/runner.py         |  | app/publisher.py     |  |
+|  | local disk | OCI PAR    |  | auto/explicit route   |  | safe_extract_tar     |  |
+|  | (15m/60m) + cleanup     |  | GcpJobReconciler      |  | local | Google Drive |  |
+|  +------------+------------+  +-----------+-----------+  +----------+-----------+  |
++---------------+---------------------------+-------------------------+--------------+
+                | input/result buffer       | dispatch / poll         | publish
+                v                           v                         v
++-------------------------+   +-----------------------------+   +--------------------+
+| Temp Buffer             |   | [3] Worker Targets          |   | Final Output       |
+| - Local Disk (dev)      |<->| - local  : root .venv GPU   |   | - Local API Files  |
+| - OCI Object Storage    |   | - windows: poll_agent ($0)  |   | - Private Google   |
+|   (short-lived PAR URL) |   | - gcp    : Spot L4 -> T4    |   |   Drive (clips/ +  |
++-------------------------+   |   (Seoul/Tokyo/Osaka/TW)    |   |   reel + ACL)      |
+                              | - tencent: Seoul T4 Spot    |   +--------------------+
+                              +-------------+---------------+
+                                            | runs worker.run_job -> result.tar
+                                            v
++------------------------------------------------------------------------------------+
+| [4] worker/  (worker/*.py: stdlib-only  +  worker/highlight/: CUDA/NVDEC | MPS)    |
+|                                                                                    |
+|  Input (PAR / YouTube / Local) -> Court Guard -> packaging.py (result.tar+SHA256)  |
+|     |                                                                              |
+|     +-> Stage 1 detect.py : YOLO11-pose + ByteTrack -> 0-margin Court Filter       |
+|     |                       + SAM 3 (default) / YOLOE + optional TrackNetV3        |
+|     +-> Stage 2 plays.py  : Motion Seeds / Shuttle Rally / Events + Audio DSP      |
+|     |                       + optional VLM Rerank -> Parallel H.264 Clips & Reel   |
+|     +-> Discovery CLI     : discovery*.py + fusion*.py + model_mix.py (SPEC.md)    |
++------------------------------------------------------------------------------------+
 ```
+
+- **로컬 모드(`STORAGE_MODE=local`, `WORKER_DEFAULT_TARGET=local`)**: Docker PostgreSQL과 로컬 디스크·로컬 GPU(`mps`/`cuda:0`)만 사용해 클라우드 계정 없이 전체 웹 흐름을 실행합니다.
+- **클라우드 모드(`STORAGE_MODE=oci`, `WORKER_DEFAULT_TARGET=auto`)**: `windows`(홈 PC 아웃바운드 폴링) → `gcp`(서울·도쿄·오사카·대만 L4→T4 Spot + `GcpJobReconciler` 자동 완료·전환) → `tencent`(서울 T4 Spot) 순으로 작업을 배정하고 비공개 Google Drive에 결과를 발행합니다.
 
 ## 디렉터리 안내
 
@@ -61,9 +107,10 @@ NVIDIA GPU 환경에서는 `--device cuda:0`을 사용합니다.
 
 ```sh
 docker compose -f backend/docker-compose.yml up -d
+uv sync --frozen
 uv sync --directory backend && cp backend/.env.example backend/.env
 npm --prefix frontend install && npm --prefix frontend run build
-PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --reload --port 8000
+PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
 ```
 
 `http://127.0.0.1:8000`에서 로그인·업로드·코트 4점 지정·로컬 워커 실행까지 바로 확인할 수 있습니다.
