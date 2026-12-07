@@ -34,6 +34,7 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
    - GPU를 띄우기 전에 `validate_court_payload()`로 볼록 사각형·면적 0.5% 이상 조건을 검사합니다.
    - 진행 중인 작업 수(`MAX_CONCURRENT_JOBS`)와 최근 24시간 시작된 작업 수(`MAX_DAILY_JOBS`, 초안 상태 제외)를 확인합니다.
    - `WorkerRouter`가 명시 대상 또는 `auto`(`windows` → `gcp` → `tencent`) 순서로 작업을 배정합니다.
+   - GCP Batch(`gcp`)는 기본으로 동아시아 인접 리전(`asia-northeast3` 서울 → `asia-northeast1` 도쿄 → `asia-northeast2` 오사카 → `asia-east1` 대만)에서 L4 Spot을 우선 탐색하고, 모두 품절이면 T4 Spot(서울→도쿄→대만)으로 자동 폴백합니다(`GCP_REGIONS`, `GCP_GPU_PROFILES`). 백그라운드 `GcpJobReconciler`가 상태를 주기 확인(`GCP_POLL_INTERVAL_S`)해 `SUCCEEDED` 시 자동 발행하고, 비동기 Spot 품절이나 큐 대기 초과(`GCP_SPOT_QUEUE_TIMEOUT_S`) 시 기존 작업을 취소한 뒤 다음 리전/GPU 또는 Tencent로 자동 전환합니다.
 4. 완료 발행(`finalize_job_result`):
    - `result.tar`를 수신해 `safe_extract_tar()`로 안전하게 해제한 뒤 `ResultPublisher`로 발행하고, OCI/로컬 임시 버퍼(`input`, `result.tar`)를 삭제합니다.
 
