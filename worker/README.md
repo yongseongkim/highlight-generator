@@ -127,7 +127,7 @@ uv run highlight-fusion data/game.mp4 --sport badminton --court court.json \
 ### 실행 대상 선택 (`windows` / `gcp` / `tencent` / `local`)
 
 - **`windows` (홈 Windows PC · RTX GPU)**: 공유기 포트포워딩이나 VPN 없이 `python -m worker.poll_agent`가 `backend/`로 Outbound HTTPS 하트비트·작업 폴링을 보냅니다. 집 IP로 YouTube를 내려받을 수 있어 데이터센터 봇 차단을 피하고 추가 GPU 과금 없이 처리합니다.
-- **`gcp` (GCP Batch Spot · `g2-standard-4` NVIDIA L4 24 GB)**: `GcpBatchDispatcher`가 서울 리전(`asia-northeast3`) Spot Batch Job 페이로드를 생성합니다.
+- **`gcp` (GCP Batch Spot · 동아시아 멀티 리전 L4→T4)**: `GcpBatchDispatcher`가 서울(`asia-northeast3`) → 도쿄(`asia-northeast1`) → 오사카(`asia-northeast2`) → 대만(`asia-east1`) 순으로 L4 Spot(`g2-standard-4`)을 먼저 시도하고, 모두 품절이면 T4 Spot(`n1-standard-4`, 서울→도쿄→대만)으로 폴백하는 Spot Batch Job 페이로드를 생성합니다.
 - **`tencent` (Tencent Cloud Spot · `GN7.2XLARGE32` NVIDIA T4 16 GB)**: `TencentSpotDispatcher`가 `SPOTPAID` CVM `RunInstances` 요청과 완료 시 자동 종료(`trap ... shutdown -h now`) cloud-init 스크립트를 생성합니다. 기본 YouTube 포맷에서 AV1을 제외하므로 T4 NVDEC에서도 동작합니다.
 - **`auto` 라우팅 (`WorkerRouter`)**: 기본 순서 `("windows", "gcp", "tencent")`로 확인해 Windows PC 하트비트가 살아 있으면 먼저 배정하고, 꺼져 있거나 Spot 재고가 부족하면 다음 대상으로 자동 폴백합니다.
 

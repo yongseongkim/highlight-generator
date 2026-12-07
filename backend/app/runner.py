@@ -3,22 +3,31 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
 from app.config import REPO_ROOT, Settings
 from app.db.repository import JobRepository
+from app.models import JobRecord, JobStatus, utcnow
+from app.storage import StorageAdapter
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from worker.contracts import (  # noqa: E402
+    DEFAULT_HIGHLIGHT_BUDGET_S,
+    DEFAULT_MAX_CANDIDATE_CLIPS,
+    DEFAULT_MAX_HIGHLIGHTS,
+)
 from worker.dispatch import (  # noqa: E402
     DispatchResult,
     GcpBatchConfig,
@@ -31,6 +40,36 @@ from worker.dispatch import (  # noqa: E402
     WorkerJobSpec,
     WorkerRouter,
 )
+from worker.poll_agent import redact_text_urls  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+_GCP_SPOT_UNAVAILABLE_TOKENS = (
+    "RESOURCE_POOL_EXHAUSTED",
+    "ZONE_RESOURCE_POOL_EXHAUSTED",
+    "STOCKOUT",
+    "PREEMPTED",
+    "QUOTA_EXCEEDED",
+    "DOES NOT EXIST IN ZONE",
+    "NOT SUPPORTED IN",
+    "UNSUPPORTED MACHINE",
+    "UNSUPPORTED ACCELERATOR",
+)
+
+
+@dataclass(frozen=True)
+class GcpJobStatus:
+    state: str
+    description: str = ""
+    spot_unavailable: bool = False
+
+
+def is_gcp_spot_unavailable_text(text: str) -> bool:
+    """Detect Spot capacity exhaustion or unsupported GPU/region responses from GCP Batch."""
+    upper = text.upper()
+    if any(token in upper for token in _GCP_SPOT_UNAVAILABLE_TOKENS):
+        return True
+    return "ACCELERATOR" in upper and ("NOT AVAILABLE" in upper or "NOT FOUND" in upper or "DOES NOT EXIST" in upper)
 
 
 class PostgresWindowsDispatcher:
@@ -104,20 +143,23 @@ class GcpBatchHttpClient:
             if close_client:
                 client.close()
 
-        if resp.status_code in {429, 503} or "RESOURCE_POOL_EXHAUSTED" in resp.text:
+        if resp.status_code in {429, 503} or is_gcp_spot_unavailable_text(resp.text):
             raise TargetUnavailableError(f"GCP Spot capacity unavailable (HTTP {resp.status_code})")
         if resp.status_code not in {200, 201}:
             raise RuntimeError(f"GCP Batch submit failed (HTTP {resp.status_code}): {resp.text[:300]}")
         data = resp.json()
         return str(data.get("name") or f"{endpoint_url}/{gcp_job_id}")
 
-    def get_job_state(self, remote_job_name: str) -> str:
-        token = self._access_token()
-        url = (
+    def _job_url(self, remote_job_name: str) -> str:
+        return (
             remote_job_name
             if remote_job_name.startswith("https://")
             else f"https://batch.googleapis.com/v1/{remote_job_name.lstrip('/')}"
         )
+
+    def get_job_status(self, remote_job_name: str) -> GcpJobStatus:
+        token = self._access_token()
+        url = self._job_url(remote_job_name)
         close_client = self._http_client is None
         client = self._http_client or httpx.Client(timeout=20.0)
         try:
@@ -127,7 +169,30 @@ class GcpBatchHttpClient:
                 client.close()
         if resp.status_code != 200:
             raise RuntimeError(f"GCP Batch status check failed (HTTP {resp.status_code})")
-        return str(resp.json().get("status", {}).get("state", "STATE_UNSPECIFIED"))
+        status_obj = resp.json().get("status") or {}
+        state = str(status_obj.get("state", "STATE_UNSPECIFIED"))
+        events = status_obj.get("statusEvents") or []
+        descriptions = [str(ev.get("description", "")).strip() for ev in events if isinstance(ev, dict) and ev.get("description")]
+        joined = " | ".join(descriptions[-3:])
+        spot_unavail = any(is_gcp_spot_unavailable_text(desc) for desc in descriptions)
+        return GcpJobStatus(state=state, description=joined, spot_unavailable=spot_unavail)
+
+    def get_job_state(self, remote_job_name: str) -> str:
+        return self.get_job_status(remote_job_name).state
+
+    def delete_job(self, remote_job_name: str) -> None:
+        """Cancel/delete a GCP Batch job idempotently (200/202/204/404 treated as success)."""
+        token = self._access_token()
+        url = self._job_url(remote_job_name)
+        close_client = self._http_client is None
+        client = self._http_client or httpx.Client(timeout=20.0)
+        try:
+            resp = client.delete(url, headers={"Authorization": f"Bearer {token}"})
+        finally:
+            if close_client:
+                client.close()
+        if resp.status_code not in {200, 202, 204, 404}:
+            raise RuntimeError(f"GCP Batch delete failed (HTTP {resp.status_code})")
 
 
 def sign_tencent_tc3_headers(
@@ -250,7 +315,9 @@ def build_worker_router(
         dispatchers["gcp"] = GcpBatchDispatcher(
             GcpBatchConfig(
                 project_id=settings.gcp_project_id,
-                region=settings.gcp_region,
+                region=settings.gcp_regions[0] if settings.gcp_regions else settings.gcp_region,
+                regions=settings.gcp_regions,
+                gpu_profiles=settings.gcp_gpu_profiles,
                 image_uri=settings.gcp_batch_image_uri,
                 service_account_email=settings.gcp_worker_sa_email,
             ),
@@ -278,3 +345,187 @@ def build_worker_router(
         )
 
     return WorkerRouter(dispatchers, default_order=settings.worker_fallback_order)
+
+
+class GcpJobReconciler:
+    """Poll active GCP Batch Spot jobs to auto-publish on success or fail over across regions/GPUs."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        repo: JobRepository,
+        storage: StorageAdapter,
+        router: WorkerRouter,
+        gcp_client: Any,
+        finalize_job_result: Callable[[str], JobRecord],
+        clock: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self.settings = settings
+        self.repo = repo
+        self.storage = storage
+        self.router = router
+        self.gcp_client = gcp_client
+        self.finalize_job_result = finalize_job_result
+        self.clock = clock
+
+    def _build_retry_spec(self, job: JobRecord) -> tuple[WorkerJobSpec, str]:
+        if not job.court_json:
+            raise ValueError("Cannot retry GCP job without stored court_json")
+        io_binding = self.storage.prepare_worker_io(
+            job_id=job.id,
+            input_key=job.storage_input_key if job.source_type == "upload" else None,
+            video_name=job.video_name,
+            remote_worker=True,
+        )
+        spec = WorkerJobSpec(
+            job_id=job.id,
+            court_config=job.court_json,
+            input_par_url=io_binding.input_par_url if job.source_type == "upload" else None,
+            youtube_url=job.source_youtube_url if job.source_type == "youtube" else None,
+            result_par_url=io_binding.result_par_url,
+            video_name=job.video_name,
+            sport=job.sport,
+            detail_backend=job.detail_backend,
+            shuttle_model=self.settings.worker_shuttle_model or None,
+            enable_audio=self.settings.worker_enable_audio,
+            pose_batch_size=self.settings.worker_pose_batch_size,
+            pose_tensorrt=self.settings.worker_pose_tensorrt,
+            video_encoder=self.settings.worker_video_encoder,
+            vlm_api_url=self.settings.vlm_api_url or None,
+            vlm_model=self.settings.vlm_model or None,
+            vlm_api_key=self.settings.vlm_api_key or None,
+            vlm_top_k=self.settings.vlm_top_k,
+            max_highlights=DEFAULT_MAX_HIGHLIGHTS,
+            highlight_budget=DEFAULT_HIGHLIGHT_BUDGET_S,
+            max_candidate_clips=DEFAULT_MAX_CANDIDATE_CLIPS,
+            allow_http=(
+                self.settings.public_base_url.startswith("http://127.0.0.1")
+                or self.settings.public_base_url.startswith("http://localhost")
+            ),
+        )
+        return spec, io_binding.result_key
+
+    def _count_tried_gcp_candidates(self, attempts: list[list[str]]) -> int:
+        # Count every attempted GCP candidate entry ("gcp:<region>:<gpu>") so duplicate
+        # accelerator types across different machine types still advance the plan index.
+        count = sum(
+            1
+            for target, _reason in attempts
+            if isinstance(target, str) and target.startswith("gcp:")
+        )
+        return count if count > 0 else 1
+
+    def _fail_over_spot_job(self, job: JobRecord, reason: str) -> JobRecord:
+        assert job.remote_job_ref is not None
+        try:
+            self.gcp_client.delete_job(job.remote_job_ref)
+        except Exception:
+            pass  # best-effort cancel before switching region/target
+
+        prior_attempts = [list(a) for a in (job.dispatch_attempts or [])]
+        next_index = self._count_tried_gcp_candidates(prior_attempts)
+        prior_attempts.append(["gcp_watcher", reason])
+
+        spec, result_key = self._build_retry_spec(job)
+        gcp_dispatcher = self.router.dispatchers.get("gcp")
+        if isinstance(gcp_dispatcher, GcpBatchDispatcher):
+            try:
+                res = gcp_dispatcher.submit(spec, start_candidate_index=next_index)
+                combined = prior_attempts + [[t, r] for t, r in res.attempts]
+                return self.repo.update_job(
+                    job.id,
+                    status=JobStatus.RUNNING,
+                    assigned_target="gcp",
+                    remote_job_ref=res.remote_ref,
+                    storage_result_key=result_key,
+                    dispatch_attempts=combined,
+                    error_message=None,
+                )
+            except TargetUnavailableError as exc:
+                prior_attempts.append(["gcp", f"unavailable:{exc}"])
+
+        if job.requested_target == "auto" and "tencent" in self.router.dispatchers:
+            try:
+                tc_res = self.router.dispatch(spec, target="tencent")
+                combined = prior_attempts + [[t, r] for t, r in tc_res.attempts]
+                return self.repo.update_job(
+                    job.id,
+                    status=JobStatus.RUNNING,
+                    assigned_target="tencent",
+                    remote_job_ref=tc_res.remote_ref,
+                    storage_result_key=result_key,
+                    dispatch_attempts=combined,
+                    error_message=None,
+                )
+            except TargetUnavailableError as exc:
+                prior_attempts.append(["tencent", f"unavailable:{exc}"])
+
+        self.storage.cleanup_job_temp(input_key=job.storage_input_key, result_key=job.storage_result_key)
+        return self.repo.update_job(
+            job.id,
+            status=JobStatus.FAILED,
+            dispatch_attempts=prior_attempts,
+            error_message=redact_text_urls(f"All Spot GPU regions/targets exhausted ({reason})"),
+            worker_env=None,
+        )
+
+    def reconcile_job(self, job_id: str) -> JobRecord | None:
+        job = self.repo.get_job(job_id)
+        if (
+            job is None
+            or job.assigned_target != "gcp"
+            or job.status not in {JobStatus.QUEUED, JobStatus.RUNNING}
+            or not job.remote_job_ref
+        ):
+            return None
+
+        status = self.gcp_client.get_job_status(job.remote_job_ref)
+        if status.state == "SUCCEEDED":
+            return self.finalize_job_result(job.id)
+
+        elapsed_s = (self.clock() - job.updated_at).total_seconds()
+        timed_out_in_queue = (
+            status.state in {"QUEUED", "SCHEDULED"}
+            and elapsed_s >= self.settings.gcp_spot_queue_timeout_s
+        )
+        spot_exhausted = status.spot_unavailable and status.state in {"QUEUED", "SCHEDULED", "FAILED"}
+
+        if spot_exhausted or timed_out_in_queue:
+            reason = (
+                f"spot_unavailable:{status.description[:120]}"
+                if spot_exhausted
+                else f"queue_timeout:{int(elapsed_s)}s"
+            )
+            return self._fail_over_spot_job(job, reason)
+
+        if status.state == "FAILED":
+            self.storage.cleanup_job_temp(input_key=job.storage_input_key, result_key=job.storage_result_key)
+            detail = redact_text_urls(status.description or "GCP Batch job failed")
+            return self.repo.update_job(
+                job.id,
+                status=JobStatus.FAILED,
+                error_message=detail,
+                worker_env=None,
+            )
+
+        return None
+
+    def reconcile_all(self) -> int:
+        active_jobs = [
+            j
+            for j in self.repo.list_jobs(limit=50)
+            if j.assigned_target == "gcp" and j.status in {JobStatus.QUEUED, JobStatus.RUNNING} and j.remote_job_ref
+        ]
+        handled = 0
+        for job in active_jobs:
+            try:
+                if self.reconcile_job(job.id) is not None:
+                    handled += 1
+            except Exception as exc:
+                logger.warning(
+                    "GCP job reconciliation failed for job=%s: %s",
+                    job.id,
+                    redact_text_urls(f"{type(exc).__name__}: {exc}"),
+                )
+        return handled

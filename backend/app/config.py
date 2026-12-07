@@ -5,10 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sys
 from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from worker.dispatch import DEFAULT_GCP_SPOT_GPU_PROFILES, DEFAULT_GCP_SPOT_REGIONS  # noqa: E402
 
 
 def _parse_csv(raw: str) -> tuple[str, ...]:
@@ -17,6 +23,22 @@ def _parse_csv(raw: str) -> tuple[str, ...]:
 
 def _parse_emails(raw: str) -> frozenset[str]:
     return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+def _parse_gcp_gpu_profiles(raw: str) -> tuple[tuple[str, str, int], ...]:
+    items = _parse_csv(raw)
+    if not items:
+        return DEFAULT_GCP_SPOT_GPU_PROFILES
+    profiles: list[tuple[str, str, int]] = []
+    for item in items:
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) not in {2, 3} or not parts[0] or not parts[1]:
+            raise ValueError(f"Invalid GCP_GPU_PROFILES entry {item!r}; expected machine:accelerator[:count]")
+        count = int(parts[2]) if len(parts) == 3 and parts[2] else 1
+        if count < 1:
+            raise ValueError(f"Accelerator count must be positive in GCP_GPU_PROFILES entry {item!r}")
+        profiles.append((parts[0], parts[1], count))
+    return tuple(profiles)
 
 
 @dataclass(frozen=True)
@@ -77,9 +99,13 @@ class Settings:
     oci_auth_mode: str = "instance_principal"  # instance_principal | config_file
     oci_par_ttl_minutes: int = 60
 
-    # GCP Batch L4 Spot
+    # GCP Batch Spot (multi-region & GPU fallback: Seoul -> Tokyo -> Osaka -> Taiwan, L4 -> T4)
     gcp_project_id: str = ""
     gcp_region: str = "asia-northeast3"
+    gcp_regions: tuple[str, ...] = DEFAULT_GCP_SPOT_REGIONS
+    gcp_gpu_profiles: tuple[tuple[str, str, int], ...] = DEFAULT_GCP_SPOT_GPU_PROFILES
+    gcp_poll_interval_s: float = 15.0
+    gcp_spot_queue_timeout_s: float = 180.0
     gcp_batch_image_uri: str = ""
     gcp_worker_sa_email: str = ""
     gcp_sa_json_b64: str = ""
@@ -109,6 +135,16 @@ class Settings:
             else public_base_url.startswith("https://")
         )
         fallback = _parse_csv(e.get("WORKER_FALLBACK_ORDER", "windows,gcp,tencent")) or ("windows", "gcp", "tencent")
+        gcp_region = e.get("GCP_REGION", "asia-northeast3").strip() or "asia-northeast3"
+        raw_gcp_regions = _parse_csv(e.get("GCP_REGIONS", ""))
+        if raw_gcp_regions:
+            gcp_regions = raw_gcp_regions
+        elif e.get("GCP_REGION", "").strip():
+            # Legacy single GCP_REGION sets preferred primary region while keeping East-Asia fallbacks.
+            gcp_regions = tuple(dict.fromkeys((gcp_region, *DEFAULT_GCP_SPOT_REGIONS)))
+        else:
+            gcp_regions = DEFAULT_GCP_SPOT_REGIONS
+        gcp_gpu_profiles = _parse_gcp_gpu_profiles(e.get("GCP_GPU_PROFILES", ""))
         local_data_raw = e.get("LOCAL_DATA_DIR", str(BACKEND_ROOT / "data")).strip()
         local_data_dir = Path(local_data_raw)
         if not local_data_dir.is_absolute():
@@ -162,7 +198,11 @@ class Settings:
             oci_auth_mode=e.get("OCI_AUTH_MODE", "instance_principal").strip().lower(),
             oci_par_ttl_minutes=int(e.get("OCI_PAR_TTL_MINUTES", "60")),
             gcp_project_id=e.get("GCP_PROJECT_ID", "").strip(),
-            gcp_region=e.get("GCP_REGION", "asia-northeast3").strip(),
+            gcp_region=gcp_regions[0],
+            gcp_regions=gcp_regions,
+            gcp_gpu_profiles=gcp_gpu_profiles,
+            gcp_poll_interval_s=max(1.0, float(e.get("GCP_POLL_INTERVAL_S", "15"))),
+            gcp_spot_queue_timeout_s=max(15.0, float(e.get("GCP_SPOT_QUEUE_TIMEOUT_S", "180"))),
             gcp_batch_image_uri=e.get("GCP_BATCH_IMAGE_URI", "").strip(),
             gcp_worker_sa_email=e.get("GCP_WORKER_SA_EMAIL", "").strip(),
             gcp_sa_json_b64=e.get("GCP_SA_JSON_B64", "").strip(),

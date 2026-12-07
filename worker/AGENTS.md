@@ -41,7 +41,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `contracts.py` | Stdlib-only shared option defaults, enums (`detail_backend`, `video_encoder`, `sport`, VLM pair guard), and duration-proportional recommended/candidate clip limits used by `worker/` and `backend/` |
 | `run_job.py`, `packaging.py` | Single-job runner (PAR/YouTube/local), court pre-validation, `result.tar` + `worker_manifest.json` |
 | `par_io.py`, `youtube.py` | Streaming PAR HTTP GET/PUT with token redaction/retries; non-AV1 `yt-dlp` download |
-| `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp`/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |
+| `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp` (multi-region L4→T4 Spot plan)/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |
 | `Dockerfile`, `scripts/build_and_push.sh` | CUDA 12.8 pre-baked container (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`) |
 
 `scripts/benchmark_pose.py`, `benchmark_patterns.py`, `benchmark_fusion.py`,

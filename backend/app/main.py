@@ -34,7 +34,7 @@ from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, UserSession, utcnow
 from app.preview import FfmpegUnavailableError, concat_clips_to_reel, extract_preview_frame, validate_court_payload
 from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
-from app.runner import build_worker_router
+from app.runner import GcpBatchHttpClient, GcpJobReconciler, build_worker_router
 from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
 
 if str(REPO_ROOT) not in sys.path:
@@ -50,7 +50,7 @@ from worker.contracts import (  # noqa: E402
     WORKER_DETAIL_BACKENDS,
     WORKER_SPORTS,
 )
-from worker.dispatch import TargetUnavailableError, WorkerJobSpec, WorkerRouter  # noqa: E402
+from worker.dispatch import GcpBatchDispatcher, TargetUnavailableError, WorkerJobSpec, WorkerRouter  # noqa: E402
 from worker.poll_agent import redact_text_urls  # noqa: E402
 from worker.run_job import sanitize_video_name  # noqa: E402
 from worker.youtube import validate_youtube_url  # noqa: E402
@@ -144,19 +144,48 @@ def create_app(
     reel_builder=concat_clips_to_reel,
     oauth_exchanger=exchange_google_code,
     run_local_in_background: bool = True,
+    gcp_client: Any = None,
+    enable_cloud_watcher: bool = True,
 ) -> FastAPI:
     cfg = settings or Settings.from_env()
     job_repo = repo or PostgresJobRepository(cfg.database_url)
     storage_adapter = storage or _build_storage(cfg)
     result_publisher = publisher or _build_publisher(cfg)
-    worker_router = router or build_worker_router(cfg, job_repo)
+    active_gcp_client = (
+        gcp_client
+        if gcp_client is not None
+        else (
+            GcpBatchHttpClient(cfg)
+            if (cfg.gcp_project_id and cfg.gcp_batch_image_uri and cfg.gcp_worker_sa_email)
+            else None
+        )
+    )
+    worker_router = router or build_worker_router(cfg, job_repo, gcp_client=active_gcp_client)
+
+    watcher_stop = threading.Event()
+    watcher_thread: threading.Thread | None = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal watcher_thread
         job_repo.init_schema()
+        reconciler = getattr(_app.state, "gcp_reconciler", None)
+        if enable_cloud_watcher and reconciler is not None:
+            def _watch_loop() -> None:
+                while not watcher_stop.wait(cfg.gcp_poll_interval_s):
+                    try:
+                        reconciler.reconcile_all()
+                    except Exception:
+                        pass
+
+            watcher_thread = threading.Thread(target=_watch_loop, name="gcp-job-watcher", daemon=True)
+            watcher_thread.start()
         try:
             yield
         finally:
+            watcher_stop.set()
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=2.0)
             job_repo.close()
 
     app = FastAPI(title="highlight-generator API", version="0.1.0", lifespan=lifespan)
@@ -204,6 +233,18 @@ def create_app(
             shutil.rmtree(work_dir, ignore_errors=True)
 
     app.state.finalize_job_result = finalize_job_result
+    app.state.gcp_reconciler = (
+        GcpJobReconciler(
+            settings=cfg,
+            repo=job_repo,
+            storage=storage_adapter,
+            router=worker_router,
+            gcp_client=active_gcp_client,
+            finalize_job_result=finalize_job_result,
+        )
+        if active_gcp_client is not None and "gcp" in worker_router.dispatchers
+        else None
+    )
 
     def _run_local_job_sync(job_id: str, spec: WorkerJobSpec) -> None:
         job_repo.update_job(job_id, status=JobStatus.RUNNING, assigned_target="local", assigned_worker_id="local")
@@ -336,10 +377,17 @@ def create_app(
         now = utcnow()
         cutoff = now - timedelta(seconds=cfg.windows_heartbeat_ttl_s)
         heartbeats = job_repo.list_heartbeats()
+        gcp_disp = worker_router.dispatchers.get("gcp")
+        gcp_spot_plan = (
+            [c.label for c in gcp_disp.config.candidate_plan()]
+            if isinstance(gcp_disp, GcpBatchDispatcher)
+            else []
+        )
         return {
             "configured_targets": _exposed_targets(),
             "default_target": _effective_default_target(),
             "fallback_order": list(cfg.worker_fallback_order),
+            "gcp_spot_plan": gcp_spot_plan,
             "windows_online": any(h.target == "windows" and h.last_seen_at >= cutoff for h in heartbeats),
             "workers": [h.to_public_dict(online=(h.last_seen_at >= cutoff)) for h in heartbeats],
         }
