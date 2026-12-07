@@ -156,7 +156,7 @@ export default function App() {
               <span className="pill pill-outline">
                 {me.publisher_mode === "gdrive" ? "비공개 Google Drive" : "로컬 저장"}
               </span>
-              {workers && (
+              {workers && workers.configured_targets.includes("windows") && (
                 <span className={`pill ${workers.windows_online ? "pill-success" : "pill-neutral"}`}>
                   {workers.windows_online
                     ? `Windows PC 온라인${onlineWinWorker?.gpu_name ? ` · ${onlineWinWorker.gpu_name}` : ""}`

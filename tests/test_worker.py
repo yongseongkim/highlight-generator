@@ -780,6 +780,86 @@ class WorkerDispatchAndRouterTests(unittest.TestCase):
             self.assertEqual(res.status, "succeeded")
             self.assertEqual(res.payload["worker_target"], "local")
 
+    def test_local_worker_python_resolution_prefers_repo_venv_and_explicit_override(self) -> None:
+        from worker.run_job import resolve_worker_python
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo_venv_py = root / ".venv" / "bin" / "python"
+            repo_venv_py.parent.mkdir(parents=True)
+            repo_venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            backend_venv = root / "backend" / ".venv"
+            backend_venv.mkdir(parents=True)
+
+            # 1) Explicit argument takes precedence.
+            self.assertEqual(
+                resolve_worker_python("/opt/custom/python", env={}, repo_root=root),
+                "/opt/custom/python",
+            )
+            # 2) LOCAL_WORKER_PYTHON env var overrides auto-detection.
+            self.assertEqual(
+                resolve_worker_python(env={"LOCAL_WORKER_PYTHON": "/env/worker/python"}, repo_root=root),
+                "/env/worker/python",
+            )
+            # 3) Running from backend/.venv auto-selects repo-root .venv/bin/python.
+            self.assertEqual(
+                resolve_worker_python(
+                    env={},
+                    repo_root=root,
+                    current_prefix=str(backend_venv),
+                    current_executable=str(backend_venv / "bin" / "python"),
+                ),
+                str(repo_venv_py),
+            )
+            # 4) Running from repo-root .venv itself keeps current_executable.
+            self.assertEqual(
+                resolve_worker_python(
+                    env={},
+                    repo_root=root,
+                    current_prefix=str(root / ".venv"),
+                    current_executable=str(repo_venv_py),
+                ),
+                str(repo_venv_py),
+            )
+
+            # 5) LocalWorkerDispatcher forwards python_executable to both detect & plays commands.
+            seen_exes: list[str] = []
+
+            def fake_runner(cmd: list[str]) -> None:
+                seen_exes.append(cmd[0])
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                stem = Path(cmd[3]).stem
+                if cmd[2] == "worker.highlight.detect":
+                    (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
+                    (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
+                elif cmd[2] == "worker.highlight.plays":
+                    (out_dir / "review.html").write_text("<html>ok</html>", encoding="utf-8")
+                    (out_dir / f"{stem}_plays.json").write_text(
+                        json.dumps({"reel": None, "selected_units": []}),
+                        encoding="utf-8",
+                    )
+
+            models = root / "models"
+            models.mkdir()
+            (models / "yolo11s-pose.pt").write_bytes(b"pose")
+            video = root / "match.mp4"
+            video.write_bytes(b"video")
+            spec = WorkerJobSpec(
+                job_id="local-py-1",
+                court_config=VALID_COURT,
+                input_file=video,
+                output_tar=root / "result.tar",
+                detail_backend="none",
+            )
+            local = LocalWorkerDispatcher(
+                device="mps",
+                models_dir=models,
+                python_executable=repo_venv_py,
+                command_runner=fake_runner,
+            )
+            local.submit(spec)
+            self.assertEqual(seen_exes, [str(repo_venv_py), str(repo_venv_py)])
+
 
 class WindowsPollAgentTests(unittest.TestCase):
     def test_poll_agent_claims_executes_and_redacts_failure_errors(self) -> None:

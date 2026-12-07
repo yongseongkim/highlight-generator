@@ -299,6 +299,7 @@ def build_worker_router(
         "local": LocalWorkerDispatcher(
             device=settings.local_worker_device,
             models_dir=settings.models_dir,
+            python_executable=settings.local_worker_python or None,
             command_runner=local_command_runner,
             verify_checkpoints=local_verify_checkpoints,
         ),

@@ -280,6 +280,16 @@ def create_app(
         except AuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from None
 
+    def _exposed_targets() -> list[str]:
+        if storage_adapter.mode == "local":
+            return ["local"] if "local" in worker_router.dispatchers else []
+        return sorted(worker_router.dispatchers.keys())
+
+    def _effective_default_target() -> str:
+        if storage_adapter.mode == "local" and cfg.worker_default_target == "auto":
+            return "local"
+        return cfg.worker_default_target
+
     # --- Health & Auth ---
 
     @app.get("/api/health")
@@ -289,7 +299,7 @@ def create_app(
             "auth_mode": cfg.auth_mode,
             "storage_mode": storage_adapter.mode,
             "publisher_mode": result_publisher.mode,
-            "default_target": cfg.worker_default_target,
+            "default_target": _effective_default_target(),
         }
 
     @app.get("/api/me")
@@ -301,8 +311,8 @@ def create_app(
             "auth_mode": cfg.auth_mode,
             "storage_mode": storage_adapter.mode,
             "publisher_mode": result_publisher.mode,
-            "default_target": cfg.worker_default_target,
-            "available_targets": sorted(worker_router.dispatchers.keys()),
+            "default_target": _effective_default_target(),
+            "available_targets": _exposed_targets(),
         }
 
     @app.get("/auth/login")
@@ -374,8 +384,8 @@ def create_app(
             else []
         )
         return {
-            "configured_targets": sorted(worker_router.dispatchers.keys()),
-            "default_target": cfg.worker_default_target,
+            "configured_targets": _exposed_targets(),
+            "default_target": _effective_default_target(),
             "fallback_order": list(cfg.worker_fallback_order),
             "gcp_spot_plan": gcp_spot_plan,
             "windows_online": any(h.target == "windows" and h.last_seen_at >= cutoff for h in heartbeats),
@@ -437,7 +447,9 @@ def create_app(
     @app.post("/api/jobs")
     def create_job(body: CreateJobRequest, user: UserSession = Depends(current_user)) -> dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
-        requested_target = body.target or cfg.worker_default_target
+        requested_target = body.target or _effective_default_target()
+        if requested_target == "auto" and storage_adapter.mode == "local":
+            requested_target = "local"
 
         youtube_url: str | None = None
         storage_input_key: str | None = None
@@ -547,7 +559,9 @@ def create_app(
         if job_repo.count_started_jobs_since(since_24h) >= cfg.max_daily_jobs:
             raise HTTPException(status_code=429, detail="Daily job limit reached")
 
-        chosen_target = body.target or job.requested_target or cfg.worker_default_target
+        chosen_target = body.target or job.requested_target or _effective_default_target()
+        if chosen_target == "auto" and storage_adapter.mode == "local":
+            chosen_target = "local"
         remote_worker = chosen_target != "local"
         try:
             io_binding = storage_adapter.prepare_worker_io(

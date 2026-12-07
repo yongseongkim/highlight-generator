@@ -1084,6 +1084,83 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertEqual(unavail.status_code, 503)
                 self.assertNotIn("/secret/server/path", unavail.text)
 
+    def test_local_storage_mode_exposes_local_target_resolves_auto_and_forwards_worker_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "yolo11s-pose.pt").write_bytes(b"pose")
+            custom_py = str(root / "venv" / "bin" / "python")
+
+            settings = Settings.from_env({
+                "AUTH_MODE": "local",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "auto",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "HIGHLIGHT_MODELS_DIR": str(models_dir),
+                "LOCAL_WORKER_DEVICE": "mps",
+                "LOCAL_WORKER_PYTHON": custom_py,
+                "OWNER_EMAIL": "owner@example.com",
+            })
+            self.assertEqual(settings.local_worker_python, custom_py)
+            repo = InMemoryJobRepository()
+            seen_exes: list[str] = []
+
+            def fake_worker_cli(cmd: list[str]) -> None:
+                seen_exes.append(cmd[0])
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                stem = Path(cmd[3]).stem
+                if cmd[2] == "worker.highlight.detect":
+                    (out_dir / f"{stem}_poses.npz").write_bytes(b"npz")
+                    (out_dir / f"{stem}_highlights.json").write_text("{}", encoding="utf-8")
+                elif cmd[2] == "worker.highlight.plays":
+                    (out_dir / "review.html").write_text("<html>ok</html>", encoding="utf-8")
+                    (out_dir / f"{stem}_plays.json").write_text(
+                        json.dumps({"reel": None, "selected_units": []}),
+                        encoding="utf-8",
+                    )
+
+            router = build_worker_router(settings, repo, local_command_runner=fake_worker_cli)
+            app = create_app(
+                settings=settings,
+                repo=repo,
+                router=router,
+                run_local_in_background=False,
+            )
+
+            with TestClient(app) as client:
+                me = client.get("/api/me").json()
+                self.assertEqual(me["available_targets"], ["local"])
+                self.assertEqual(me["default_target"], "local")
+
+                workers = client.get("/api/workers").json()
+                self.assertEqual(workers["configured_targets"], ["local"])
+                self.assertEqual(workers["default_target"], "local")
+
+                # Upload + start with target="auto" resolves cleanly to local and invokes LOCAL_WORKER_PYTHON.
+                created = client.post(
+                    "/api/jobs",
+                    json={"title": "Auto Local", "source_type": "upload", "video_name": "m.mp4", "detail_backend": "none", "target": "auto"},
+                ).json()
+                job_id = created["job"]["id"]
+                self.assertEqual(client.put(f"/api/jobs/{job_id}/upload", content=b"mp4").status_code, 200)
+                started = client.post(f"/api/jobs/{job_id}/start", json={"court": VALID_COURT, "target": "auto"})
+                self.assertEqual(started.status_code, 200)
+                self.assertEqual(started.json()["job"]["status"], "DONE")
+                self.assertEqual(started.json()["job"]["assigned_target"], "local")
+                self.assertEqual(seen_exes, [custom_py, custom_py])
+
+                # Explicit remote target under STORAGE_MODE=local still fails explicitly with 400.
+                created2 = client.post(
+                    "/api/jobs",
+                    json={"title": "Remote Reject", "source_type": "upload", "video_name": "m2.mp4", "detail_backend": "none"},
+                ).json()
+                job2_id = created2["job"]["id"]
+                self.assertEqual(client.put(f"/api/jobs/{job2_id}/upload", content=b"mp4").status_code, 200)
+                rejected = client.post(f"/api/jobs/{job2_id}/start", json={"court": VALID_COURT, "target": "gcp"})
+                self.assertEqual(rejected.status_code, 400)
+
     def test_gcp_multiregion_config_status_client_and_async_spot_reconciler(self) -> None:
         from datetime import timedelta
         from app.runner import GcpBatchHttpClient, GcpJobReconciler, GcpJobStatus

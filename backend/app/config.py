@@ -52,6 +52,7 @@ class Settings:
 
     local_data_dir: Path = BACKEND_ROOT / "data"
     local_worker_device: str = "mps"
+    local_worker_python: str = ""
     local_auth_email: str = "owner@example.com"
     public_base_url: str = "http://127.0.0.1:8000"
     frontend_dist_dir: Path = REPO_ROOT / "frontend" / "dist"
@@ -161,6 +162,7 @@ class Settings:
             worker_fallback_order=fallback,
             local_data_dir=local_data_dir,
             local_worker_device=e.get("LOCAL_WORKER_DEVICE", "mps").strip(),
+            local_worker_python=e.get("LOCAL_WORKER_PYTHON", "").strip(),
             local_auth_email=e.get("LOCAL_AUTH_EMAIL", owner).strip().lower(),
             public_base_url=public_base_url,
             frontend_dist_dir=Path(e.get("FRONTEND_DIST_DIR", str(REPO_ROOT / "frontend" / "dist"))),
