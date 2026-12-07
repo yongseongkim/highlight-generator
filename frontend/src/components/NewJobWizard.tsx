@@ -6,6 +6,7 @@ import {
   uploadVideoWithProgress,
 } from "../api";
 import { extractYoutubeVideoId } from "../courtGeometry";
+import { resolveSelectedTarget, resolveTargetOptions } from "../workerTargets";
 import type {
   CourtConfig,
   JobRecord,
@@ -68,14 +69,11 @@ export function NewJobWizard({
 
   const activeJob = resumeJob ?? draftJob;
 
-  const targetOptions = useMemo<WorkerTargetOption[]>(() => {
-    const available = new Set(workers?.configured_targets ?? me.available_targets);
-    const list: WorkerTargetOption[] = ["auto"];
-    for (const candidate of ["windows", "gcp", "tencent", "local"] as const) {
-      if (available.has(candidate)) list.push(candidate);
-    }
-    return list;
-  }, [workers, me.available_targets]);
+  const targetOptions = useMemo<WorkerTargetOption[]>(
+    () => resolveTargetOptions(workers?.configured_targets ?? me.available_targets),
+    [workers, me.available_targets],
+  );
+  const effectiveTarget = resolveSelectedTarget(target, targetOptions);
 
   const youtubeThumbnailUrl = useMemo(() => {
     const url = activeJob?.source_youtube_url;
@@ -112,7 +110,7 @@ export function NewJobWizard({
         video_name: file?.name ?? "input.mp4",
         youtube_url: sourceType === "youtube" ? youtubeUrl.trim() : undefined,
         detail_backend: detailBackend,
-        target,
+        target: effectiveTarget,
       });
       onJobUpdated(created.job);
 
@@ -159,7 +157,7 @@ export function NewJobWizard({
     try {
       payload = {
         court: courtConfig,
-        target,
+        target: effectiveTarget,
         max_highlights: parseBoundedNumber(maxHighlightsInput, "추천 클립 수", 0, 50, true),
         highlight_budget: parseBoundedNumber(highlightBudgetInput, "추천 예산 초", 0, 1200, false),
         max_candidate_clips: parseBoundedNumber(maxCandidateClipsInput, "후보 장면 풀", -1, 120, true),
@@ -314,7 +312,7 @@ export function NewJobWizard({
             <label className="field">
               <span>실행 워커</span>
               <select
-                value={target}
+                value={effectiveTarget}
                 onChange={(e) => setTarget(e.target.value as WorkerTargetOption)}
               >
                 {targetOptions.map((opt) => (
@@ -429,7 +427,7 @@ export function NewJobWizard({
             <label className="field inline-target">
               <span>실행 워커</span>
               <select
-                value={target}
+                value={effectiveTarget}
                 onChange={(e) => setTarget(e.target.value as WorkerTargetOption)}
               >
                 {targetOptions.map((opt) => (

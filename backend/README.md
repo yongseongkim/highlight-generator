@@ -61,14 +61,20 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 
 ---
 
-## 로컬 실행 (Docker PostgreSQL)
+## 로컬 실행 (Docker PostgreSQL · 클라우드/Spot 불필요)
+
+로컬 모드(`STORAGE_MODE=local`, `WORKER_DEFAULT_TARGET=local`)에서는 `backend/.venv`로 API 서버를 띄우더라도 GPU 추론 서브프로세스는 저장소 루트 `.venv`의 Python(`LOCAL_WORKER_PYTHON`으로 재정의 가능)을 자동 선택해 실행합니다.
 
 ```sh
 docker compose -f backend/docker-compose.yml up -d
+uv sync --frozen
 uv sync --directory backend
+npm install --prefix frontend && npm --prefix frontend run build
 cp backend/.env.example backend/.env
-PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --reload --port 8000
+PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
 ```
+
+실행 후 브라우저에서 `http://127.0.0.1:8000`을 열면 Same-Origin 정적 웹 UI로 바로 접속할 수 있습니다.
 
 ## OCI + `sops` 운영 실행
 
