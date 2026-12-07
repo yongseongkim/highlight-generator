@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import sys
 from typing import Any, Callable
@@ -40,6 +41,8 @@ from worker.dispatch import (  # noqa: E402
     WorkerRouter,
 )
 from worker.poll_agent import redact_text_urls  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 _GCP_SPOT_UNAVAILABLE_TOKENS = (
     "RESOURCE_POOL_EXHAUSTED",
@@ -403,13 +406,14 @@ class GcpJobReconciler:
         return spec, io_binding.result_key
 
     def _count_tried_gcp_candidates(self, attempts: list[list[str]]) -> int:
-        # Each submitted or unavailable GCP candidate attempt has target prefix "gcp:".
-        tried = {
-            target
+        # Count every attempted GCP candidate entry ("gcp:<region>:<gpu>") so duplicate
+        # accelerator types across different machine types still advance the plan index.
+        count = sum(
+            1
             for target, _reason in attempts
             if isinstance(target, str) and target.startswith("gcp:")
-        }
-        return len(tried) if tried else 1
+        )
+        return count if count > 0 else 1
 
     def _fail_over_spot_job(self, job: JobRecord, reason: str) -> JobRecord:
         assert job.remote_job_ref is not None
@@ -514,6 +518,13 @@ class GcpJobReconciler:
         ]
         handled = 0
         for job in active_jobs:
-            if self.reconcile_job(job.id) is not None:
-                handled += 1
+            try:
+                if self.reconcile_job(job.id) is not None:
+                    handled += 1
+            except Exception as exc:
+                logger.warning(
+                    "GCP job reconciliation failed for job=%s: %s",
+                    job.id,
+                    redact_text_urls(f"{type(exc).__name__}: {exc}"),
+                )
         return handled

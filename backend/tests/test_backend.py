@@ -1318,6 +1318,55 @@ class BackendApiEndToEndTests(unittest.TestCase):
         self.assertNotIn("SECRET", res3.error_message or "")
         self.assertIn(("inputs/j-err/bad.mp4", "results/j-err/result.tar"), fake_storage.cleaned)
 
+        # (e) Duplicate accelerator labels in attempts still advance candidate index cleanly,
+        #     and reconcile_all() isolates per-job errors so one failing poll does not starve others.
+        self.assertEqual(
+            reconciler._count_tried_gcp_candidates([
+                ["gcp:asia-northeast3:nvidia-l4", "unavailable:stockout"],
+                ["gcp:asia-northeast3:nvidia-l4", "submitted"],
+            ]),
+            2,
+        )
+        broken_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast3/jobs/hl-j-broken"
+        healthy_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast1/jobs/hl-j-healthy"
+        repo.create_job(JobRecord(
+            id="j-broken",
+            requester_email="owner@example.com",
+            title="Broken Poll",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="gcp",
+            assigned_target="gcp",
+            remote_job_ref=broken_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-broken/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast3:nvidia-l4", "submitted"]],
+            updated_at=now[0],
+        ))
+        repo.create_job(JobRecord(
+            id="j-healthy",
+            requester_email="owner@example.com",
+            title="Healthy Poll",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="gcp",
+            assigned_target="gcp",
+            remote_job_ref=healthy_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-healthy/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast1:nvidia-l4", "submitted"]],
+            updated_at=now[0],
+        ))
+        # broken_ref is absent from status_by_ref -> raises KeyError; healthy_ref must still finalize.
+        fake_gcp.status_by_ref[healthy_ref] = GcpJobStatus(state="SUCCEEDED")
+        handled = reconciler.reconcile_all()
+        self.assertEqual(handled, 1)
+        self.assertIn("j-healthy", finalized)
+
 
 if __name__ == "__main__":
     unittest.main()
