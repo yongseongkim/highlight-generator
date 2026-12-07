@@ -678,6 +678,72 @@ class WorkerDispatchAndRouterTests(unittest.TestCase):
         with self.assertRaises(TargetUnavailableError):
             router.dispatch(spec, target="windows")
 
+    def test_gcp_batch_multi_region_and_gpu_spot_fallback_chain(self) -> None:
+        from worker.dispatch import DEFAULT_GCP_SPOT_GPU_PROFILES, DEFAULT_GCP_SPOT_REGIONS
+
+        spec = self._sample_cloud_spec()
+        cfg = GcpBatchConfig(
+            project_id="my-proj",
+            image_uri="asia-northeast3-docker.pkg.dev/my-proj/hl/worker:v1",
+            service_account_email="worker@my-proj.iam.gserviceaccount.com",
+            regions=DEFAULT_GCP_SPOT_REGIONS,
+            gpu_profiles=DEFAULT_GCP_SPOT_GPU_PROFILES,
+        )
+        plan = cfg.candidate_plan()
+        # L4 across Seoul -> Tokyo -> Osaka -> Taiwan, then T4 across Seoul -> Tokyo -> Taiwan (skipping Osaka T4).
+        self.assertEqual(
+            [c.label for c in plan],
+            [
+                "asia-northeast3:nvidia-l4",
+                "asia-northeast1:nvidia-l4",
+                "asia-northeast2:nvidia-l4",
+                "asia-east1:nvidia-l4",
+                "asia-northeast3:nvidia-tesla-t4",
+                "asia-northeast1:nvidia-tesla-t4",
+                "asia-east1:nvidia-tesla-t4",
+            ],
+        )
+
+        # Simulate L4 exhausted in all 4 East-Asia regions -> succeeds on Seoul T4 with unique job id.
+        seen_calls: list[tuple[str, str, str, str]] = []
+
+        def fake_submit(endpoint_url: str, gcp_job_id: str, payload: dict) -> str:
+            policy = payload["allocationPolicy"]["instances"][0]["policy"]
+            accel = policy["accelerators"][0]["type"]
+            machine = policy["machineType"]
+            seen_calls.append((endpoint_url, gcp_job_id, machine, accel))
+            if accel == "nvidia-l4":
+                raise TargetUnavailableError("ZONE_RESOURCE_POOL_EXHAUSTED")
+            return f"{endpoint_url}/{gcp_job_id}"
+
+        gcp = GcpBatchDispatcher(cfg, submit_fn=fake_submit)
+        res = gcp.submit(spec)
+        self.assertEqual(res.target, "gcp")
+        self.assertEqual(res.status, "submitted")
+        self.assertEqual(len(seen_calls), 5)
+        # First 4 tried L4 across Seoul/Tokyo/Osaka/Taiwan; 5th succeeded on Seoul T4 with unique -a4 suffix.
+        self.assertIn("/locations/asia-northeast3/jobs", seen_calls[0][0])
+        self.assertIn("/locations/asia-northeast1/jobs", seen_calls[1][0])
+        self.assertIn("/locations/asia-northeast2/jobs", seen_calls[2][0])
+        self.assertIn("/locations/asia-east1/jobs", seen_calls[3][0])
+        self.assertEqual(seen_calls[4][1], "hl-job-flex-1-a4")
+        self.assertEqual(seen_calls[4][2], "n1-standard-4")
+        self.assertEqual(seen_calls[4][3], "nvidia-tesla-t4")
+        self.assertEqual(len(res.attempts), 5)
+        self.assertEqual(res.attempts[-1], ("gcp:asia-northeast3:nvidia-tesla-t4", "submitted"))
+
+        # Resuming from start_candidate_index=5 jumps directly to Tokyo T4.
+        seen_calls.clear()
+        res_resume = gcp.submit(spec, start_candidate_index=5)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertIn("/locations/asia-northeast1/jobs", seen_calls[0][0])
+        self.assertEqual(seen_calls[0][1], "hl-job-flex-1-a5")
+        self.assertEqual(res_resume.attempts[-1], ("gcp:asia-northeast1:nvidia-tesla-t4", "submitted"))
+
+        # When start_candidate_index is past end of plan, raises TargetUnavailableError cleanly.
+        with self.assertRaises(TargetUnavailableError):
+            gcp.submit(spec, start_candidate_index=len(plan))
+
     def test_local_dispatcher_runs_in_process(self) -> None:
         def fake_runner(cmd: list[str]) -> None:
             out_dir = Path(cmd[cmd.index("--out-dir") + 1])

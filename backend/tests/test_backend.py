@@ -1084,6 +1084,289 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertEqual(unavail.status_code, 503)
                 self.assertNotIn("/secret/server/path", unavail.text)
 
+    def test_gcp_multiregion_config_status_client_and_async_spot_reconciler(self) -> None:
+        from datetime import timedelta
+        from app.runner import GcpBatchHttpClient, GcpJobReconciler, GcpJobStatus
+
+        # 1) Settings defaults to Seoul -> Tokyo -> Osaka -> Taiwan and L4 -> T4 profiles.
+        cfg_default = Settings.from_env({
+            "GCP_PROJECT_ID": "proj-1",
+            "GCP_BATCH_IMAGE_URI": "asia-northeast3-docker.pkg.dev/proj-1/hl/worker:v1",
+            "GCP_WORKER_SA_EMAIL": "worker@proj-1.iam.gserviceaccount.com",
+        })
+        self.assertEqual(
+            cfg_default.gcp_regions,
+            ("asia-northeast3", "asia-northeast1", "asia-northeast2", "asia-east1"),
+        )
+        self.assertEqual(
+            cfg_default.gcp_gpu_profiles,
+            (("g2-standard-4", "nvidia-l4", 1), ("n1-standard-4", "nvidia-tesla-t4", 1)),
+        )
+        # Explicit single-region GCP_REGIONS override is respected verbatim.
+        cfg_custom = Settings.from_env({
+            "GCP_REGIONS": "asia-northeast1,asia-east1",
+            "GCP_GPU_PROFILES": "g2-standard-4:nvidia-l4",
+            "GCP_SPOT_QUEUE_TIMEOUT_S": "120",
+        })
+        self.assertEqual(cfg_custom.gcp_regions, ("asia-northeast1", "asia-east1"))
+        self.assertEqual(cfg_custom.gcp_gpu_profiles, (("g2-standard-4", "nvidia-l4", 1),))
+        self.assertEqual(cfg_custom.gcp_spot_queue_timeout_s, 120.0)
+
+        # 2) GcpBatchHttpClient parses statusEvents spot exhaustion and supports idempotent delete_job.
+        deleted_urls: list[str] = []
+
+        def gcp_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "GET":
+                return httpx.Response(200, json={
+                    "status": {
+                        "state": "QUEUED",
+                        "statusEvents": [
+                            {"description": "ZONE_RESOURCE_POOL_EXHAUSTED in asia-northeast3-a"}
+                        ],
+                    }
+                })
+            if request.method == "DELETE":
+                deleted_urls.append(url)
+                return httpx.Response(404, json={"error": {"message": "not found"}})
+            if request.method == "POST":
+                return httpx.Response(400, text="Accelerator nvidia-tesla-t4 does not exist in zone asia-northeast2-a")
+            raise AssertionError(f"Unexpected GCP HTTP call: {request.method} {url}")
+
+        http_client = GcpBatchHttpClient(cfg_default, http_client=httpx.Client(transport=httpx.MockTransport(gcp_handler)))
+        with patch.object(http_client, "_access_token", return_value="tok"):
+            st = http_client.get_job_status("projects/proj-1/locations/asia-northeast3/jobs/hl-j1")
+            self.assertEqual(st.state, "QUEUED")
+            self.assertTrue(st.spot_unavailable)
+            http_client.delete_job("projects/proj-1/locations/asia-northeast3/jobs/hl-j1")
+            self.assertEqual(len(deleted_urls), 1)
+            with self.assertRaises(TargetUnavailableError):
+                http_client.submit_job("https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast2/jobs", "hl-j1", {})
+
+        # 3) GcpJobReconciler:
+        #    (a) Seoul L4 stuck/exhausted -> cancels Seoul job, fails over to Tokyo L4;
+        #    (b) Tokyo L4 SUCCEEDED -> triggers finalize_job_result automatically;
+        #    (c) All GCP candidates exhausted on auto -> fails over to Tencent Spot;
+        #    (d) Non-spot FAILED -> marks FAILED without failing over and cleans temp objects.
+        class FakeGcpClient:
+            def __init__(self) -> None:
+                self.status_by_ref: dict[str, GcpJobStatus] = {}
+                self.submitted: list[tuple[str, str]] = []
+                self.deleted: list[str] = []
+
+            def submit_job(self, endpoint_url: str, gcp_job_id: str, _payload: dict) -> str:
+                self.submitted.append((endpoint_url, gcp_job_id))
+                return f"{endpoint_url}/{gcp_job_id}"
+
+            def get_job_status(self, remote_job_name: str) -> GcpJobStatus:
+                return self.status_by_ref[remote_job_name]
+
+            def delete_job(self, remote_job_name: str) -> None:
+                self.deleted.append(remote_job_name)
+
+        class FakeCloudStorage:
+            mode = "oci"
+
+            def __init__(self) -> None:
+                self.cleaned: list[tuple[str | None, str | None]] = []
+
+            def prepare_worker_io(self, *, job_id: str, input_key: str | None, video_name: str, remote_worker: bool) -> WorkerIoBinding:
+                return WorkerIoBinding(
+                    input_par_url=f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/IN/n/ns/b/b/o/{input_key}" if input_key else None,
+                    result_par_url=f"https://objectstorage.ap-seoul-1.oraclecloud.com/p/OUT/n/ns/b/b/o/results/{job_id}/result.tar",
+                    result_key=f"results/{job_id}/result.tar",
+                )
+
+            def cleanup_job_temp(self, *, input_key: str | None, result_key: str | None) -> None:
+                self.cleaned.append((input_key, result_key))
+
+        class FakeTencentClient:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def run_instances(self, region: str, _payload: dict) -> str:
+                self.calls.append(region)
+                return f"{region}:ins-tc-fallback"
+
+        fake_gcp = FakeGcpClient()
+        fake_tc = FakeTencentClient()
+        fake_storage = FakeCloudStorage()
+        repo = InMemoryJobRepository()
+        settings = Settings.from_env({
+            "GCP_PROJECT_ID": "proj-1",
+            "GCP_REGIONS": "asia-northeast3,asia-northeast1",
+            "GCP_GPU_PROFILES": "g2-standard-4:nvidia-l4",
+            "GCP_BATCH_IMAGE_URI": "asia-northeast3-docker.pkg.dev/proj-1/hl/worker:v1",
+            "GCP_WORKER_SA_EMAIL": "worker@proj-1.iam.gserviceaccount.com",
+            "GCP_SPOT_QUEUE_TIMEOUT_S": "120",
+            "TENCENT_IMAGE_ID": "img-1",
+            "TENCENT_CONTAINER_IMAGE": "ccr/worker:v1",
+            "TENCENT_VPC_ID": "vpc-1",
+            "TENCENT_SUBNET_ID": "sub-1",
+        })
+        router = build_worker_router(settings, repo, gcp_client=fake_gcp, tencent_client=fake_tc)
+        finalized: list[str] = []
+
+        def fake_finalize(job_id: str) -> JobRecord:
+            finalized.append(job_id)
+            return repo.update_job(job_id, status=JobStatus.DONE, publish_result={"mode": "gdrive"})
+
+        now = [datetime(2026, 12, 7, 1, 0, 0, tzinfo=timezone.utc)]
+        reconciler = GcpJobReconciler(
+            settings=settings,
+            repo=repo,
+            storage=fake_storage,
+            router=router,
+            gcp_client=fake_gcp,
+            finalize_job_result=fake_finalize,
+            clock=lambda: now[0],
+        )
+
+        # (a) Job queued in Seoul L4 -> Spot exhausted -> cancels Seoul and fails over to Tokyo L4.
+        seoul_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast3/jobs/hl-j-failover"
+        job1 = repo.create_job(JobRecord(
+            id="j-failover",
+            requester_email="owner@example.com",
+            title="Failover Match",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="auto",
+            assigned_target="gcp",
+            remote_job_ref=seoul_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-failover/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast3:nvidia-l4", "submitted"]],
+            updated_at=now[0] - timedelta(seconds=30),
+        ))
+        fake_gcp.status_by_ref[seoul_ref] = GcpJobStatus(
+            state="QUEUED",
+            description="ZONE_RESOURCE_POOL_EXHAUSTED",
+            spot_unavailable=True,
+        )
+        res1 = reconciler.reconcile_job(job1.id)
+        self.assertIsNotNone(res1)
+        assert res1 is not None
+        self.assertEqual(fake_gcp.deleted, [seoul_ref])
+        self.assertEqual(res1.assigned_target, "gcp")
+        self.assertIn("/locations/asia-northeast1/jobs/hl-j-failover-a1", res1.remote_job_ref or "")
+
+        # (b) Tokyo L4 succeeds -> finalize_job_result triggered automatically.
+        tokyo_ref = res1.remote_job_ref
+        assert tokyo_ref is not None
+        fake_gcp.status_by_ref[tokyo_ref] = GcpJobStatus(state="SUCCEEDED")
+        res1_done = reconciler.reconcile_job(job1.id)
+        assert res1_done is not None
+        self.assertEqual(res1_done.status, JobStatus.DONE)
+        self.assertEqual(finalized, [job1.id])
+
+        # (c) Job already on final GCP candidate (index 1 = Tokyo L4) times out in QUEUED -> falls back to Tencent Spot.
+        tokyo_ref2 = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast1/jobs/hl-j-tc-a1"
+        job2 = repo.create_job(JobRecord(
+            id="j-tc",
+            requester_email="owner@example.com",
+            title="Tencent Fallback",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="auto",
+            assigned_target="gcp",
+            remote_job_ref=tokyo_ref2,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-tc/result.tar",
+            dispatch_attempts=[
+                ["gcp:asia-northeast3:nvidia-l4", "unavailable:exhausted"],
+                ["gcp:asia-northeast1:nvidia-l4", "submitted"],
+            ],
+            updated_at=now[0] - timedelta(seconds=200),
+        ))
+        fake_gcp.status_by_ref[tokyo_ref2] = GcpJobStatus(state="QUEUED", description="waiting", spot_unavailable=False)
+        res2 = reconciler.reconcile_job(job2.id)
+        assert res2 is not None
+        self.assertEqual(res2.assigned_target, "tencent")
+        self.assertEqual(res2.remote_job_ref, "ap-seoul:ins-tc-fallback")
+        self.assertEqual(fake_tc.calls, ["ap-seoul"])
+
+        # (d) Non-spot failure -> marks FAILED directly and cleans up temp objects.
+        bad_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast3/jobs/hl-j-err"
+        job3 = repo.create_job(JobRecord(
+            id="j-err",
+            requester_email="owner@example.com",
+            title="Bad Video",
+            source_type="upload",
+            video_name="bad.mp4",
+            requested_target="gcp",
+            assigned_target="gcp",
+            remote_job_ref=bad_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_input_key="inputs/j-err/bad.mp4",
+            storage_result_key="results/j-err/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast3:nvidia-l4", "submitted"]],
+            updated_at=now[0],
+        ))
+        fake_gcp.status_by_ref[bad_ref] = GcpJobStatus(
+            state="FAILED",
+            description="Container exited with code 1 on https://objectstorage.ap-seoul-1.oraclecloud.com/p/SECRET/n/ns/b/b/o/in.mp4",
+            spot_unavailable=False,
+        )
+        res3 = reconciler.reconcile_job(job3.id)
+        assert res3 is not None
+        self.assertEqual(res3.status, JobStatus.FAILED)
+        self.assertNotIn("SECRET", res3.error_message or "")
+        self.assertIn(("inputs/j-err/bad.mp4", "results/j-err/result.tar"), fake_storage.cleaned)
+
+        # (e) Duplicate accelerator labels in attempts still advance candidate index cleanly,
+        #     and reconcile_all() isolates per-job errors so one failing poll does not starve others.
+        self.assertEqual(
+            reconciler._count_tried_gcp_candidates([
+                ["gcp:asia-northeast3:nvidia-l4", "unavailable:stockout"],
+                ["gcp:asia-northeast3:nvidia-l4", "submitted"],
+            ]),
+            2,
+        )
+        broken_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast3/jobs/hl-j-broken"
+        healthy_ref = "https://batch.googleapis.com/v1/projects/proj-1/locations/asia-northeast1/jobs/hl-j-healthy"
+        repo.create_job(JobRecord(
+            id="j-broken",
+            requester_email="owner@example.com",
+            title="Broken Poll",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="gcp",
+            assigned_target="gcp",
+            remote_job_ref=broken_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-broken/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast3:nvidia-l4", "submitted"]],
+            updated_at=now[0],
+        ))
+        repo.create_job(JobRecord(
+            id="j-healthy",
+            requester_email="owner@example.com",
+            title="Healthy Poll",
+            source_type="youtube",
+            source_youtube_url="https://www.youtube.com/watch?v=0dj21Djz180",
+            video_name="0dj21Djz180.mp4",
+            requested_target="gcp",
+            assigned_target="gcp",
+            remote_job_ref=healthy_ref,
+            status=JobStatus.RUNNING,
+            court_json=VALID_COURT,
+            storage_result_key="results/j-healthy/result.tar",
+            dispatch_attempts=[["gcp:asia-northeast1:nvidia-l4", "submitted"]],
+            updated_at=now[0],
+        ))
+        # broken_ref is absent from status_by_ref -> raises KeyError; healthy_ref must still finalize.
+        fake_gcp.status_by_ref[healthy_ref] = GcpJobStatus(state="SUCCEEDED")
+        handled = reconciler.reconcile_all()
+        self.assertEqual(handled, 1)
+        self.assertIn("j-healthy", finalized)
+
 
 if __name__ == "__main__":
     unittest.main()

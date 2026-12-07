@@ -27,6 +27,21 @@ from worker.youtube import DEFAULT_YTDLP_FORMAT, validate_youtube_url
 
 VALID_TARGETS = ("local", "windows", "gcp", "tencent")
 
+# East-Asia Spot fallback order by lowest RTT to Korea/OCI Seoul.
+DEFAULT_GCP_SPOT_REGIONS: tuple[str, ...] = (
+    "asia-northeast3",  # Seoul
+    "asia-northeast1",  # Tokyo
+    "asia-northeast2",  # Osaka
+    "asia-east1",       # Taiwan
+)
+# Try L4 (faster, native NVENC) across nearby regions first, then fall back to T4 Spot.
+DEFAULT_GCP_SPOT_GPU_PROFILES: tuple[tuple[str, str, int], ...] = (
+    ("g2-standard-4", "nvidia-l4", 1),
+    ("n1-standard-4", "nvidia-tesla-t4", 1),
+)
+# Osaka (asia-northeast2) offers L4 GPUs but does not offer NVIDIA T4 GPUs.
+_GCP_T4_UNSUPPORTED_REGIONS = frozenset({"asia-northeast2"})
+
 
 class TargetUnavailableError(RuntimeError):
     """Raised when a worker target is offline or lacks Spot capacity so routing can fall back."""
@@ -369,26 +384,80 @@ class WindowsQueueDispatcher:
 
 
 @dataclass(frozen=True)
+class GcpSpotCandidate:
+    region: str
+    machine_type: str = "g2-standard-4"
+    accelerator_type: str = "nvidia-l4"
+    accelerator_count: int = 1
+
+    @property
+    def label(self) -> str:
+        return f"{self.region}:{self.accelerator_type}"
+
+
+@dataclass(frozen=True)
 class GcpBatchConfig:
     project_id: str
     image_uri: str
     service_account_email: str
     region: str = "asia-northeast3"
+    regions: tuple[str, ...] = field(default_factory=tuple)
     machine_type: str = "g2-standard-4"
     accelerator_type: str = "nvidia-l4"
     accelerator_count: int = 1
+    gpu_profiles: tuple[tuple[str, str, int], ...] = field(default_factory=tuple)
     provisioning_model: str = "SPOT"
     max_retry_count: int = 2
     boot_disk_gb: int = 50
     max_run_duration_s: int = 3600
     allowed_locations: tuple[str, ...] = field(default_factory=tuple)
 
+    def candidate_plan(self) -> tuple[GcpSpotCandidate, ...]:
+        """Expand configured regions and GPU profiles into an ordered Spot fallback plan."""
+        raw_regions = self.regions if self.regions else (self.region,)
+        ordered_regions: list[str] = []
+        for reg in raw_regions:
+            cleaned = reg.strip()
+            if cleaned and cleaned not in ordered_regions:
+                ordered_regions.append(cleaned)
+        if not ordered_regions:
+            ordered_regions = [self.region]
+
+        raw_profiles = (
+            self.gpu_profiles
+            if self.gpu_profiles
+            else ((self.machine_type, self.accelerator_type, self.accelerator_count),)
+        )
+        candidates: list[GcpSpotCandidate] = []
+        seen: set[tuple[str, str, str, int]] = set()
+        for machine_type, accel_type, accel_count in raw_profiles:
+            for reg in ordered_regions:
+                if (
+                    accel_type == "nvidia-tesla-t4"
+                    and reg in _GCP_T4_UNSUPPORTED_REGIONS
+                    and len(ordered_regions) > 1
+                ):
+                    continue
+                key = (reg, machine_type, accel_type, int(accel_count))
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(
+                    GcpSpotCandidate(
+                        region=reg,
+                        machine_type=machine_type,
+                        accelerator_type=accel_type,
+                        accelerator_count=int(accel_count),
+                    )
+                )
+        return tuple(candidates)
+
 
 GcpSubmitFn = Callable[[str, str, dict[str, Any]], str]
 
 
 class GcpBatchDispatcher:
-    """Build and submit GCP Batch v1 Spot GPU jobs (`g2-standard-4`, NVIDIA L4)."""
+    """Build and submit GCP Batch v1 Spot GPU jobs with multi-region / GPU fallback."""
 
     target = "gcp"
 
@@ -406,22 +475,29 @@ class GcpBatchDispatcher:
     def is_available(self) -> bool:
         return bool(self.config.project_id and self.config.image_uri and self.config.service_account_email)
 
-    def endpoint_url(self) -> str:
-        return f"https://batch.googleapis.com/v1/projects/{self.config.project_id}/locations/{self.config.region}/jobs"
+    def endpoint_url(self, region: str | None = None) -> str:
+        loc = region or self.config.region
+        return f"https://batch.googleapis.com/v1/projects/{self.config.project_id}/locations/{loc}/jobs"
 
-    def build_job_payload(self, spec: WorkerJobSpec) -> dict[str, Any]:
+    def build_job_payload(
+        self,
+        spec: WorkerJobSpec,
+        *,
+        candidate: GcpSpotCandidate | None = None,
+    ) -> dict[str, Any]:
         if spec.input_file is not None:
             raise ValueError("GCP Batch worker requires input_par_url or youtube_url, not local input_file")
         if spec.result_par_url is None:
             raise ValueError("GCP Batch worker requires result_par_url")
+        chosen = candidate or self.config.candidate_plan()[0]
         env = spec.to_worker_env(target=self.target, device="cuda:0")
         instance_policy: dict[str, Any] = {
-            "machineType": self.config.machine_type,
+            "machineType": chosen.machine_type,
             "provisioningModel": self.config.provisioning_model,
             "accelerators": [
                 {
-                    "type": self.config.accelerator_type,
-                    "count": self.config.accelerator_count,
+                    "type": chosen.accelerator_type,
+                    "count": chosen.accelerator_count,
                 }
             ],
             "bootDisk": {
@@ -439,7 +515,11 @@ class GcpBatchDispatcher:
             "serviceAccount": {"email": self.config.service_account_email},
         }
         if self.config.allowed_locations:
-            allocation_policy["location"] = {"allowedLocations": list(self.config.allowed_locations)}
+            region_locs = [
+                loc for loc in self.config.allowed_locations if chosen.region in loc
+            ]
+            if region_locs:
+                allocation_policy["location"] = {"allowedLocations": region_locs}
 
         return {
             "taskGroups": [
@@ -464,26 +544,49 @@ class GcpBatchDispatcher:
             "logsPolicy": {"destination": "CLOUD_LOGGING"},
         }
 
-    def submit(self, spec: WorkerJobSpec) -> DispatchResult:
-        payload = self.build_job_payload(spec)
+    def submit(self, spec: WorkerJobSpec, *, start_candidate_index: int = 0) -> DispatchResult:
+        plan = self.config.candidate_plan()
+        if start_candidate_index < 0 or start_candidate_index >= len(plan):
+            raise TargetUnavailableError(
+                f"No remaining GCP Spot candidates (start_candidate_index={start_candidate_index}, total={len(plan)})"
+            )
         if self.dry_run:
+            cand = plan[start_candidate_index]
+            gcp_job_id = f"hl-{spec.job_id}" if start_candidate_index == 0 else f"hl-{spec.job_id}-a{start_candidate_index}"
+            payload = self.build_job_payload(spec, candidate=cand)
             return DispatchResult(
                 target=self.target,
                 job_id=spec.job_id,
                 status="dry_run",
-                remote_ref=f"{self.endpoint_url()}?job_id=hl-{spec.job_id}",
+                remote_ref=f"{self.endpoint_url(cand.region)}?job_id={gcp_job_id}",
                 payload=payload,
+                attempts=((f"gcp:{cand.label}", "dry_run"),),
             )
         if self.submit_fn is None:
             raise RuntimeError("GcpBatchDispatcher requires submit_fn unless dry_run=True")
-        remote_name = self.submit_fn(self.endpoint_url(), f"hl-{spec.job_id}", payload)
-        return DispatchResult(
-            target=self.target,
-            job_id=spec.job_id,
-            status="submitted",
-            remote_ref=remote_name,
-            payload=payload,
-        )
+
+        attempts: list[tuple[str, str]] = []
+        for idx in range(start_candidate_index, len(plan)):
+            cand = plan[idx]
+            gcp_job_id = f"hl-{spec.job_id}" if idx == 0 else f"hl-{spec.job_id}-a{idx}"
+            payload = self.build_job_payload(spec, candidate=cand)
+            try:
+                remote_name = self.submit_fn(self.endpoint_url(cand.region), gcp_job_id, payload)
+            except TargetUnavailableError as exc:
+                attempts.append((f"gcp:{cand.label}", f"unavailable:{exc}"))
+                continue
+            attempts.append((f"gcp:{cand.label}", "submitted"))
+            return DispatchResult(
+                target=self.target,
+                job_id=spec.job_id,
+                status="submitted",
+                remote_ref=remote_name,
+                payload=payload,
+                attempts=tuple(attempts),
+            )
+
+        summary = ", ".join(f"{name}={reason}" for name, reason in attempts)
+        raise TargetUnavailableError(f"All GCP Spot candidates unavailable: {summary}")
 
 
 @dataclass(frozen=True)
@@ -644,7 +747,7 @@ class WorkerRouter:
                 status=result.status,
                 remote_ref=result.remote_ref,
                 payload=result.payload,
-                attempts=((target, result.status),),
+                attempts=result.attempts if result.attempts else ((target, result.status),),
             )
 
         order = fallback_order if fallback_order is not None else self.default_order
@@ -662,7 +765,10 @@ class WorkerRouter:
             except TargetUnavailableError as exc:
                 attempts.append((candidate, f"unavailable:{exc}"))
                 continue
-            attempts.append((candidate, result.status))
+            if result.attempts:
+                attempts.extend(result.attempts)
+            else:
+                attempts.append((candidate, result.status))
             return DispatchResult(
                 target=result.target,
                 job_id=result.job_id,
