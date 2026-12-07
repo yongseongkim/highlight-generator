@@ -235,11 +235,13 @@ class LocalWorkerDispatcher:
         *,
         device: str = "mps",
         models_dir: Path | None = None,
+        python_executable: str | Path | None = None,
         command_runner: CommandRunner | None = None,
         verify_checkpoints: bool = True,
     ) -> None:
         self.device = device
         self.models_dir = models_dir
+        self.python_executable = python_executable
         self.command_runner = command_runner
         self.verify_checkpoints = verify_checkpoints
 
@@ -288,7 +290,10 @@ class LocalWorkerDispatcher:
             input_width=spec.input_width,
             allow_http=spec.allow_http,
         )
-        kwargs: dict[str, Any] = {"verify_checkpoints": self.verify_checkpoints}
+        kwargs: dict[str, Any] = {
+            "verify_checkpoints": self.verify_checkpoints,
+            "python_executable": self.python_executable,
+        }
         if self.command_runner is not None:
             kwargs["command_runner"] = self.command_runner
         manifest = run_job(cfg, **kwargs)

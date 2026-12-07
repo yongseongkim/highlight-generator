@@ -466,9 +466,49 @@ def build_plays_command(
     return cmd
 
 
+def resolve_worker_python(
+    python_executable: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+    current_prefix: str | None = None,
+    current_executable: str | None = None,
+) -> str:
+    """Resolve the Python interpreter used to run GPU inference subprocesses.
+
+    When invoked from `backend/.venv` (which intentionally excludes PyTorch/OpenCV),
+    automatically switch to the repository root `.venv` interpreter if present so
+    `target=local` runs cleanly without breaking backend boundary isolation.
+    """
+    if python_executable is not None and str(python_executable).strip():
+        return str(python_executable).strip()
+    environ = os.environ if env is None else env
+    from_env = environ.get("LOCAL_WORKER_PYTHON", "").strip()
+    if from_env:
+        return from_env
+
+    root = (repo_root or REPO_ROOT).resolve()
+    root_venv = root / ".venv"
+    prefix_path = Path(current_prefix if current_prefix is not None else sys.prefix).resolve()
+    fallback_exe = current_executable if current_executable is not None else sys.executable
+    if prefix_path != root_venv.resolve():
+        for rel in (Path("bin") / "python", Path("Scripts") / "python.exe"):
+            candidate = root_venv / rel
+            if candidate.is_file():
+                # Keep the venv entrypoint path (do not resolve symlinks) so Python loads `.venv/pyvenv.cfg`.
+                return str(candidate)
+    return fallback_exe
+
+
 def _default_run_command(cmd: list[str]) -> None:
     print(f"[worker] exec: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    repo_str = str(REPO_ROOT)
+    parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if repo_str not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([repo_str, *parts]) if parts else repo_str
+    subprocess.run(cmd, env=env, check=True)
 
 
 def run_job(
@@ -476,6 +516,7 @@ def run_job(
     *,
     command_runner: CommandRunner = _default_run_command,
     verify_checkpoints: bool = True,
+    python_executable: str | Path | None = None,
 ) -> dict:
     """Execute one complete highlight extraction job and return the worker manifest."""
     if verify_checkpoints:
@@ -532,8 +573,16 @@ def run_job(
         detect_dir.mkdir(parents=True, exist_ok=True)
         plays_dir.mkdir(parents=True, exist_ok=True)
 
+        worker_python = resolve_worker_python(python_executable)
+
         t0 = time.perf_counter()
-        detect_cmd = build_detect_command(config, video_path=video_path, court_path=court_path, detect_dir=detect_dir)
+        detect_cmd = build_detect_command(
+            config,
+            video_path=video_path,
+            court_path=court_path,
+            detect_dir=detect_dir,
+            python_executable=worker_python,
+        )
         command_runner(detect_cmd)
         timings["detect_stage_s"] = time.perf_counter() - t0
 
@@ -544,6 +593,7 @@ def run_job(
             court_path=court_path,
             detect_dir=detect_dir,
             plays_dir=plays_dir,
+            python_executable=worker_python,
         )
         prev_vlm_key = os.environ.get("VLM_API_KEY")
         if config.vlm_api_key is not None:
