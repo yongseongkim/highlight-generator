@@ -81,6 +81,7 @@
 | `benchmark/` | Mac 실측 벤치마크 요약과 비교 결과 | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md` | 포즈 독립 탐색(`highlight-discover`) 모듈·한도·입출력 계약 | [SPEC.md](SPEC.md) |
 | `docs/` | 종목별 후속 설계([종목 SPEC](docs/specs/README.md)) 및 비전 모델 조사([모델 조사](docs/research/vision-models-2026-11-19.md)) | [docs/specs/README.md](docs/specs/README.md) |
+| `references/` | 외부 스포츠 CV·텔레메트리 사례 분석([참고 자료](references/README.md)) | [references/README.md](references/README.md) |
 
 개발 지침과 불변 규칙은 루트 [AGENTS.md](AGENTS.md)와 각 하위 디렉터리의 `AGENTS.md`에 영문으로 정리했습니다.
 

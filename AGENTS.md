@@ -74,6 +74,7 @@ Python >=3.10 managed with `uv`; frontend uses Vite + React + TypeScript.
 | `frontend/` | Static SPA (`dist/`) with Google login gate, upload/YouTube wizard, interactive 4-corner court Canvas, job monitoring | [frontend/AGENTS.md](frontend/AGENTS.md), [frontend/README.md](frontend/README.md) |
 | `benchmark/` | Compact Mac benchmark summaries and resource charts | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md`, `docs/` | Implemented discovery contract (`SPEC.md`), proposed sport/model-mix specs (`docs/specs/`), vision model research (`docs/research/`, not Mac results) | [SPEC.md](SPEC.md), [docs/specs/README.md](docs/specs/README.md) |
+| `references/` | External sports CV and telemetry case-study notes (evidence-backed reference docs, not implemented specs) | [references/README.md](references/README.md) |
 | `detector/`, `videos/` | Legacy 2019 CNN experiment with separate `requirements.txt`; do not share code with `worker/highlight/` | — |
 
 ## Cross-cutting invariants
