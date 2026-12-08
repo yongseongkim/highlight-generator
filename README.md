@@ -78,7 +78,7 @@
 | `worker/` | 핵심 비전·하이라이트 엔진(`worker/highlight/`), CLI, YouTube/PAR 실행기, 멀티 타깃 라우터, Windows 폴링 에이전트, CUDA Docker 이미지 | [worker/README.md](worker/README.md) |
 | `backend/` | FastAPI + PostgreSQL API 서버, Google 로그인 허용 목록, 로컬/OCI PAR 스토리지, 비공개 Google Drive 업로더, `sops` 시크릿 | [backend/README.md](backend/README.md) |
 | `frontend/` | Vite + React + TypeScript 정적 웹 UI, 코트 4점 Canvas 기하 검증, 업로드·작업 모니터링 | [frontend/README.md](frontend/README.md) |
-| `benchmark/` | Mac 실측 벤치마크 요약과 비교 결과 | [benchmark/README.md](benchmark/README.md) |
+| `benchmark/` | Mac 실측 벤치마크 요약·비교 결과와 측정 스크립트(`benchmark/scripts/`) | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md` | 포즈 독립 탐색(`highlight-discover`) 모듈·한도·입출력 계약 | [SPEC.md](SPEC.md) |
 | `docs/` | 종목별 후속 설계([종목 SPEC](docs/specs/README.md)) 및 비전 모델 조사([모델 조사](docs/research/vision-models-2026-11-19.md)) | [docs/specs/README.md](docs/specs/README.md) |
 | `references/` | 외부 스포츠 CV·텔레메트리 사례 분석([참고 자료](references/README.md)) | [references/README.md](references/README.md) |
@@ -115,8 +115,7 @@ PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --
 `http://127.0.0.1:8000`에서 로그인·업로드·코트 4점 지정·로컬 워커 실행까지 바로 확인할 수 있습니다.
 OCI + 원격 GPU(Windows PC · GCP Spot · Tencent Spot) 연결과 `sops` 시크릿 설정은 [backend/README.md](backend/README.md)와 [worker/README.md](worker/README.md)를 참고하세요.
 
-## 현재 한계와 이전 코드
+## 현재 한계
 
 - 카메라 움직임 보정, 자동 구장 탐색, 셔틀·공의 공식 착지/득점 판정은 아직 구현하지 않았습니다(`TrackNetV3` 셔틀 궤적·타구·랠리 경계와 오디오·VLM 평가는 보조 추정 단서입니다).
 - 움직임 기반 구간은 추정치이므로 작은 기술 동작을 놓치거나 랠리 일부가 잘릴 수 있으며, 포즈나 드문 객체 관측만으로 득점·완전한 랠리를 확정하지 않습니다.
-- `detector/`와 `videos/`는 2019년 CNN 분류 실험 코드이며, 별도 `requirements.txt`를 사용하고 현재 `worker/highlight/` 파이프라인과 코드를 공유하지 않습니다.
