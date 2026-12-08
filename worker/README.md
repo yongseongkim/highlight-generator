@@ -207,17 +207,17 @@ uv run python -m worker.poll_agent \
 
 ```sh
 # 새 포즈·배드민턴 추론 측정
-uv run python scripts/benchmark_pose.py data/game.mp4 --pipeline badminton \
+uv run python benchmark/scripts/benchmark_pose.py data/game.mp4 --pipeline badminton \
   --device mps --monitor-mac --out-dir outputs/macbook/fast-run
 
 # 저장된 캐시로 움직임 기반 클립·합본 출력 측정
-uv run python scripts/benchmark_patterns.py data/game.mp4 \
+uv run python benchmark/scripts/benchmark_patterns.py data/game.mp4 \
   --pose-root outputs/pose-cache --sam-root outputs/sam-cache \
   --court-root outputs/courts --out-dir outputs/motion-run \
   --motion-seeds --max-highlights 5 --highlight-budget 120 --reel --monitor-mac
 
 # Mac 자원 사용량 그래프 생성
-uv run python scripts/plot_mac_benchmark.py outputs/macbook/fast-run
+uv run python benchmark/scripts/plot_mac_benchmark.py outputs/macbook/fast-run
 ```
 
 `--monitor-mac`의 부모 최대 RSS는 FFmpeg 자식 프로세스 메모리와 GPU 전체 메모리를 포함하지 않으며, Mac CPU·GPU 카운터에는 다른 앱 사용량도 섞입니다.

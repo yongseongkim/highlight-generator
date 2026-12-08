@@ -44,10 +44,11 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp` (multi-region L4→T4 Spot plan)/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |
 | `Dockerfile`, `scripts/build_and_push.sh` | CUDA 12.8 pre-baked container (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`) |
 
-`scripts/benchmark_pose.py`, `benchmark_patterns.py`, `benchmark_fusion.py`,
-`benchmark_worker_perf.py`, `monitor_mac.py`, and `plot_mac_benchmark.py`
-measure inference, cached extraction, worker TrackNetV3/clip-export perf, and
-Mac resources. Behavior tests live in `../tests/`.
+`../benchmark/scripts/` (`benchmark_pose.py`, `benchmark_patterns.py`,
+`benchmark_fusion.py`, `benchmark_worker_perf.py`, `monitor_mac.py`,
+`plot_mac_benchmark.py`) measures inference, cached extraction, worker
+TrackNetV3/clip-export perf, and Mac resources. Behavior tests live in
+`../tests/`.
 
 ## Invariants
 
