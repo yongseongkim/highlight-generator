@@ -21,7 +21,7 @@ Vite + React + TypeScript static SPA served Same-Origin by `backend/` (no separa
 | `courtGeometry.ts`, `courtGeometry.test.ts` | Client-side convex 4-pt court (>= 0.5% area) + net (>= 5% length) validation, YouTube ID parser |
 | `candidateSelection.ts`, `candidateSelection.test.ts` | Candidate clip selection presets, rank/time sorting, filtering, and duration summary helpers |
 | `workerTargets.ts`, `workerTargets.test.ts` | Worker target option resolution (omits remote/`auto` choices in local-only mode) |
-| `components/BrandMark.tsx` | Centered minimal white-tile vector brand icon (`public/favicon.svg`, `favicon.ico`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `site.webmanifest`) |
+| `components/BrandMark.tsx` | Borderless inline vector brand symbol (transparent `public/favicon.svg`, `favicon.ico`; white-background app icons `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `site.webmanifest`) |
 | `components/CourtCanvas.tsx` | Pointer-draggable 4-corner court + 2-point ground net Canvas over preview/thumbnail/local image |
 | `components/NewJobWizard.tsx` | 2-step upload/YouTube wizard, worker target picker (`auto`/`windows`/`gcp`/`tencent`/`local`), duration-proportional clip defaults |
 | `components/CandidatePicker.tsx` | Playable candidate scene grid with recommendation badges, presets, and instant custom reel builder (`POST /api/jobs/{id}/reel`) |
