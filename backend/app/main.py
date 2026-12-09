@@ -705,6 +705,29 @@ def create_app(
         def serve_index() -> FileResponse:
             return FileResponse(index_html)
 
+    static_root_files = {
+        "favicon.svg": "image/svg+xml",
+        "favicon.ico": "image/x-icon",
+        "apple-touch-icon.png": "image/png",
+        "icon-192.png": "image/png",
+        "icon-512.png": "image/png",
+        "site.webmanifest": "application/manifest+json",
+    }
+    for filename, media_type in static_root_files.items():
+        candidate_path = cfg.frontend_dist_dir / filename
+        if candidate_path.is_file():
+            def _make_static_route(file_path: Path, content_type: str):
+                def _serve_static_root_file() -> FileResponse:
+                    return FileResponse(file_path, media_type=content_type)
+                return _serve_static_root_file
+
+            app.add_api_route(
+                f"/{filename}",
+                _make_static_route(candidate_path, media_type),
+                methods=["GET"],
+                include_in_schema=False,
+            )
+
     return app
 
 

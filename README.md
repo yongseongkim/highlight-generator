@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="frontend/public/favicon.svg" width="72" alt="highlight-generator icon" />
+</p>
+
 # highlight-generator
 
 스포츠 경기 영상에서 하이라이트 후보를 찾아 클립과 합본으로 추출합니다.
@@ -77,7 +81,7 @@
 | --- | --- | --- |
 | `worker/` | 핵심 비전·하이라이트 엔진(`worker/highlight/`), CLI, YouTube/PAR 실행기, 멀티 타깃 라우터, Windows 폴링 에이전트, CUDA Docker 이미지 | [worker/README.md](worker/README.md) |
 | `backend/` | FastAPI + PostgreSQL API 서버, Google 로그인 허용 목록, 로컬/OCI PAR 스토리지, 비공개 Google Drive 업로더, `sops` 시크릿 | [backend/README.md](backend/README.md) |
-| `frontend/` | Vite + React + TypeScript 정적 웹 UI, 코트 4점 Canvas 기하 검증, 업로드·작업 모니터링 | [frontend/README.md](frontend/README.md) |
+| `frontend/` | Vite + React + TypeScript 정적 웹 UI, 브랜드·파비콘·PWA 아이콘 자산, 코트 4점 Canvas 검증, 후보 선택·작업 모니터링 | [frontend/README.md](frontend/README.md) |
 | `benchmark/` | Mac 실측 벤치마크 요약·비교 결과와 측정 스크립트(`benchmark/scripts/`) | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md` | 포즈 독립 탐색(`highlight-discover`) 모듈·한도·입출력 계약 | [SPEC.md](SPEC.md) |
 | `docs/` | 종목별 후속 설계([종목 SPEC](docs/specs/README.md)) 및 비전 모델 조사([모델 조사](docs/research/vision-models-2026-11-19.md)) | [docs/specs/README.md](docs/specs/README.md) |

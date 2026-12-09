@@ -17,7 +17,7 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 | `app/storage.py` | `StorageAdapter` 인터페이스: `LocalDiskStorage`(로컬 디스크 `PUT`) · `OciParStorage`(15분/1시간 단일 오브젝트 PAR) |
 | `app/publisher.py` | 경로 탈출 차단 `safe_extract_tar`, `LocalFolderPublisher`, 본인 Google One OAuth(`drive.file`) 기반 `GoogleDrivePublisher` |
 | `app/runner.py` | PostgreSQL 기반 `PostgresWindowsDispatcher`, GCP Batch REST, Tencent CVM TC3-HMAC-SHA256, `LocalWorkerDispatcher`를 `WorkerRouter`로 연결 |
-| `app/main.py` | FastAPI 라우트, 접근 제어, 작업 최종 발행·임시 파일 정리(`finalize_job_result`), `frontend/dist` 정적 서빙 |
+| `app/main.py` | FastAPI 라우트, 접근 제어, 커스텀 합본 생성(`POST /api/jobs/{id}/reel`), 작업 최종 발행·임시 파일 정리(`finalize_job_result`), `frontend/dist` 루트·`/assets`·허용 목록 아이콘/매니페스트 6종 정적 서빙 |
 | `scripts/auth_gdrive.py` | 최초 1회 본인 Google One 계정의 `drive.file` Refresh Token 발급용 CLI |
 
 ---
@@ -28,20 +28,23 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 
 `CREATED` → `UPLOADED` → `PREVIEW_READY` → `QUEUED` → `RUNNING` → `PUBLISHING` → `DONE` (오류 시 `FAILED`)
 
-1. `POST /api/jobs`: 파일 업로드 작업이면 `StorageAdapter.prepare_upload()`가 업로드용 `PUT` URL(로컬은 `/api/jobs/{id}/upload`, 클라우드는 15분 만료 OCI 쓰기 PAR)을 반환합니다. YouTube 작업은 바로 `PREVIEW_READY`가 됩니다.
+1. `POST /api/jobs`: 파일 업로드 작업이면 `StorageAdapter.prepare_upload()`가 업로드용 `PUT` URL(로컬은 `/api/jobs/{id}/upload`, 클라우드는 15분 만료 OCI 쓰기 PAR)을 반환합니다.
+   YouTube 작업은 바로 `PREVIEW_READY`가 됩니다.
 2. `POST /api/jobs/{id}/uploaded`: `ffmpeg`로 초반 프레임 1장을 추출해 `GET /api/jobs/{id}/preview.jpg`로 제공합니다.
 3. `POST /api/jobs/{id}/start`:
    - GPU를 띄우기 전에 `validate_court_payload()`로 볼록 사각형·면적 0.5% 이상 조건을 검사합니다.
    - 진행 중인 작업 수(`MAX_CONCURRENT_JOBS`)와 최근 24시간 시작된 작업 수(`MAX_DAILY_JOBS`, 초안 상태 제외)를 확인합니다.
    - `WorkerRouter`가 명시 대상 또는 `auto`(`windows` → `gcp` → `tencent`) 순서로 작업을 배정합니다.
-   - GCP Batch(`gcp`)는 기본으로 동아시아 인접 리전(`asia-northeast3` 서울 → `asia-northeast1` 도쿄 → `asia-northeast2` 오사카 → `asia-east1` 대만)에서 L4 Spot을 우선 탐색하고, 모두 품절이면 T4 Spot(서울→도쿄→대만)으로 자동 폴백합니다(`GCP_REGIONS`, `GCP_GPU_PROFILES`). 백그라운드 `GcpJobReconciler`가 상태를 주기 확인(`GCP_POLL_INTERVAL_S`)해 `SUCCEEDED` 시 자동 발행하고, 비동기 Spot 품절이나 큐 대기 초과(`GCP_SPOT_QUEUE_TIMEOUT_S`) 시 기존 작업을 취소한 뒤 다음 리전/GPU 또는 Tencent로 자동 전환합니다.
+   - GCP Batch(`gcp`)는 기본으로 동아시아 인접 리전(`asia-northeast3` 서울 → `asia-northeast1` 도쿄 → `asia-northeast2` 오사카 → `asia-east1` 대만)에서 L4 Spot을 우선 탐색하고, 모두 품절이면 T4 Spot(서울→도쿄→대만)으로 자동 폴백합니다(`GCP_REGIONS`, `GCP_GPU_PROFILES`).
+     백그라운드 `GcpJobReconciler`가 상태를 주기 확인(`GCP_POLL_INTERVAL_S`)해 `SUCCEEDED` 시 자동 발행하고, 비동기 Spot 품절이나 큐 대기 초과(`GCP_SPOT_QUEUE_TIMEOUT_S`) 시 기존 작업을 취소한 뒤 다음 리전/GPU 또는 Tencent로 자동 전환합니다.
 4. 완료 발행(`finalize_job_result`):
    - `result.tar`를 수신해 `safe_extract_tar()`로 안전하게 해제한 뒤 `ResultPublisher`로 발행하고, OCI/로컬 임시 버퍼(`input`, `result.tar`)를 삭제합니다.
 
 ### 2. Google 로그인과 비공개 Google Drive 권한 분리
 
-- **웹 로그인 (`app/auth.py`)**: `openid email profile` 스코프만 요청하고 `email_verified == true` 및 `ALLOWED_EMAILS` 포함 여부를 검사합니다. 일반 사용자는 본인 작업만, 소유자(`OWNER_EMAIL`)는 전체 작업을 조회합니다.
-- **비공개 Drive 발행 (`app/publisher.py`)**: 개인 Google 계정은 GCP Service Account 저장 용량이 0바이트이므로, 본인 Google One 계정의 **OAuth 2.0(`drive.file` 스코프, 동의 화면 `Production` 게시)**으로 Drive API v3를 직접 호출합니다.
+- 웹 로그인(`app/auth.py`): `openid email profile` 스코프만 요청하고 `email_verified == true` 및 `ALLOWED_EMAILS` 포함 여부를 검사합니다.
+  일반 사용자는 본인 작업만, 소유자(`OWNER_EMAIL`)는 전체 작업을 조회합니다.
+- 비공개 Drive 발행(`app/publisher.py`): 개인 Google 계정은 GCP Service Account 저장 용량이 0바이트이므로, 본인 Google One 계정의 OAuth 2.0(`drive.file` 스코프, 동의 화면 `Production` 게시)으로 Drive API v3를 직접 호출합니다.
   - 경기별 비공개 폴더를 생성해 합본·클립·`review.html`·`*_poses.npz`를 올리면 **본인이 항상 소유자(전체 권한)**를 유지합니다.
   - 요청자가 본인이 아닐 때만 해당 폴더에 `permissions.create(type="user", role="reader", sendNotificationEmail=False)`를 1회 호출해 본인 외에는 요청자 이메일만 볼 수 있게 제한합니다.
 
@@ -57,8 +60,9 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 | 그룹 | 엔드포인트 | 설명 |
 | --- | --- | --- |
 | 인증 · 상태 | `GET /api/health`, `GET /api/me`, `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | 세션 확인, Google OAuth 로그인·콜백, 로그아웃 |
-| 작업 관리 | `POST /api/jobs`, `PUT /api/jobs/{id}/upload`, `POST /api/jobs/{id}/uploaded`, `GET /api/jobs/{id}/preview.jpg`, `POST /api/jobs/{id}/start`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/files/{path}` | 업로드·미리보기·코트 제출·목록 조회·로컬 결과 다운로드 |
+| 작업 관리 | `POST /api/jobs`, `PUT /api/jobs/{id}/upload`, `POST /api/jobs/{id}/uploaded`, `GET /api/jobs/{id}/preview.jpg`, `POST /api/jobs/{id}/start`, `POST /api/jobs/{id}/reel`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/files/{path}` | 업로드·미리보기·코트 제출·커스텀 합본 생성·목록 조회·로컬 결과 다운로드 |
 | 워커 관리 | `GET /api/workers`, `POST /api/worker/heartbeat`, `POST /api/worker/claim`, `POST /api/worker/complete` | 워커 온라인 상태 조회 및 Windows PC 아웃바운드 폴링 |
+| 정적 프론트엔드 | `GET /`, `/assets/*`, `/favicon.svg`, `/favicon.ico`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, `/site.webmanifest` | `frontend/dist/` 빌드 산출물과 허용 목록 루트 아이콘·매니페스트 Same-Origin 서빙 |
 
 ---
 
@@ -79,7 +83,7 @@ PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --
 
 ## OCI + `sops` 운영 실행
 
-- 기존 OCI PostgreSQL 연결 문자열과 시크릿(GCP SA JSON Base64, Google OAuth, 본인 Drive Refresh Token, `WORKER_TOKEN`)은 **`sops` + `age`**로 암호화합니다([.sops.yaml.example](.sops.yaml.example)).
+- 기존 OCI PostgreSQL 연결 문자열과 시크릿(GCP SA JSON Base64, Google OAuth, 본인 Drive Refresh Token, `WORKER_TOKEN`)은 `sops` + `age`로 암호화합니다([.sops.yaml.example](.sops.yaml.example)).
 - 최초 1회 본인 Google Drive `drive.file` Refresh Token 발급:
 
 ```sh
