@@ -71,7 +71,7 @@ Python >=3.10 managed with `uv`; frontend uses Vite + React + TypeScript.
 | --- | --- | --- |
 | `worker/` | Core highlight engine (`worker/highlight/`), local CLIs, YouTube/PAR runner, multi-target router (`windows`/`gcp`/`tencent`/`local`/`auto`), Windows poll agent, CUDA 12.8 Dockerfile | [worker/AGENTS.md](worker/AGENTS.md), [worker/README.md](worker/README.md) |
 | `backend/` | Standalone FastAPI + PostgreSQL (`psycopg` v3) control plane, Google OAuth allowlist, `local`/`oci` storage, `local`/`gdrive` publisher, `sops` secrets | [backend/AGENTS.md](backend/AGENTS.md), [backend/README.md](backend/README.md) |
-| `frontend/` | Static SPA (`dist/`) with Google login gate, upload/YouTube wizard, interactive 4-corner court Canvas, job monitoring | [frontend/AGENTS.md](frontend/AGENTS.md), [frontend/README.md](frontend/README.md) |
+| `frontend/` | Static SPA (`dist/`) with Google login gate, brand/PWA icon assets, upload/YouTube wizard, interactive 4-corner court Canvas, job monitoring | [frontend/AGENTS.md](frontend/AGENTS.md), [frontend/README.md](frontend/README.md) |
 | `benchmark/` | Compact Mac benchmark summaries, resource charts, and measurement scripts (`benchmark/scripts/`) | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md`, `docs/` | Implemented discovery contract (`SPEC.md`), proposed sport/model-mix specs (`docs/specs/`), vision model research (`docs/research/`, not Mac results) | [SPEC.md](SPEC.md), [docs/specs/README.md](docs/specs/README.md) |
 | `references/` | External sports CV and telemetry case-study notes (evidence-backed reference docs, not implemented specs) | [references/README.md](references/README.md) |
