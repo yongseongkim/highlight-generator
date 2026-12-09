@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, fetchJobs, fetchMe, fetchWorkers, logout } from "./api";
+import { BrandMark } from "./components/BrandMark";
 import { JobList } from "./components/JobList";
 import { NewJobWizard } from "./components/NewJobWizard";
 import type { JobRecord, MeResponse, WorkersResponse } from "./types";
@@ -100,6 +101,7 @@ export default function App() {
     return (
       <main className="center-shell">
         <div className="login-card">
+          <BrandMark />
           <h1>Highlight Generator</h1>
           <p className="muted">세션을 확인하는 중...</p>
         </div>
@@ -111,6 +113,7 @@ export default function App() {
     return (
       <main className="center-shell">
         <div className="login-card">
+          <BrandMark />
           <h1>Highlight Generator</h1>
           <div className="alert-error">{authError}</div>
           <button type="button" className="btn-primary" onClick={() => window.location.reload()}>
@@ -125,7 +128,7 @@ export default function App() {
     return (
       <main className="center-shell">
         <div className="login-card">
-          <div className="brand-mark">HG</div>
+          <BrandMark />
           <h1>Highlight Generator</h1>
           <p className="muted">
             배드민턴 경기 영상에서 하이라이트 클립과 합본을 추출합니다.
@@ -146,7 +149,7 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-left">
-          <span className="brand-mark small">HG</span>
+          <BrandMark size="sm" />
           <div>
             <strong>Highlight Generator</strong>
             <div className="topbar-badges">

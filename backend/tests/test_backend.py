@@ -763,6 +763,13 @@ class BackendApiEndToEndTests(unittest.TestCase):
             (dist / "assets").mkdir(parents=True)
             (dist / "index.html").write_text("<!doctype html><div id='root'></div>", encoding="utf-8")
             (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+            (dist / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+            (dist / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+            (dist / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (dist / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (dist / "icon-512.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (dist / "site.webmanifest").write_text('{"name":"Highlight Generator"}', encoding="utf-8")
+            (dist / "secret.txt").write_text("should-not-be-served", encoding="utf-8")
 
             settings = Settings.from_env({
                 "AUTH_MODE": "local",
@@ -780,6 +787,21 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 asset = client.get("/assets/app.js")
                 self.assertEqual(asset.status_code, 200)
                 self.assertIn("console.log('ok')", asset.text)
+
+                expected_root_files = {
+                    "/favicon.svg": "image/svg+xml",
+                    "/favicon.ico": "image/x-icon",
+                    "/apple-touch-icon.png": "image/png",
+                    "/icon-192.png": "image/png",
+                    "/icon-512.png": "image/png",
+                    "/site.webmanifest": "application/manifest+json",
+                }
+                for route, expected_mime in expected_root_files.items():
+                    resp = client.get(route)
+                    self.assertEqual(resp.status_code, 200, route)
+                    self.assertTrue(resp.headers["content-type"].startswith(expected_mime), (route, resp.headers))
+
+                self.assertEqual(client.get("/secret.txt").status_code, 404)
 
     def test_api_and_model_defaults_match_shared_worker_contracts(self) -> None:
         from app.main import BuildCustomReelRequest, CreateJobRequest, StartJobRequest
