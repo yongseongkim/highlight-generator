@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="public/favicon.svg" width="56" alt="highlight-generator icon" />
+  <img src="public/favicon.svg" width="48" alt="highlight-generator icon" />
 </p>
 
 # highlight-generator 프론트엔드 (`frontend/`)
@@ -11,7 +11,7 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 
 | 파일 | 역할 |
 | --- | --- |
-| `public/` | 순백 배경 S자 필름 브랜드 아이콘 자산(`favicon.svg`, `favicon.ico`, `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `site.webmanifest`) |
+| `public/` | S자 필름 브랜드 아이콘 자산(투명 배경 파비콘 `favicon.svg`·`favicon.ico`, 순백 여백 앱 아이콘 `apple-touch-icon.png`·`icon-192.png`·`icon-512.png`, `site.webmanifest`) |
 | `index.html` | SVG·ICO 파비콘, Apple Touch 아이콘, Web App Manifest, `theme-color` 메타 태그 연결 |
 | `src/App.tsx` | 초기 `GET /api/me` 세션 확인, Google 로그인 화면(`/auth/login`), 상단 상태 바(모드·Windows PC 온라인 배지), 작업/워커 자동 폴링 |
 | `src/api.ts` | Same-Origin JSON 요청 헬퍼, `XMLHttpRequest` 기반 진행률 포함 `PUT` 업로드(`uploadVideoWithProgress`) |
@@ -19,7 +19,7 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 | `src/courtGeometry.ts` | 코트 4꼭짓점 볼록성·최소 면적(0.5%)·네트 바닥 선 길이(5%) 클라이언트 검증과 YouTube 영상 ID 추출 |
 | `src/candidateSelection.ts` | 후보 클립 선택 프리셋, 순위·시간순 정렬, 필터링, 총 길이 집계 헬퍼 |
 | `src/workerTargets.ts` | 로컬 전용 모드에서 원격·`auto` 대상을 숨기는 워커 대상 선택 목록 정리 |
-| `src/components/BrandMark.tsx` | 로그인·로딩·오류 카드와 상단 바에 인라인 SVG 브랜드 아이콘을 렌더링하는 순백 타일 마크 |
+| `src/components/BrandMark.tsx` | 로그인·로딩·오류 카드와 상단 바에 배경·테두리 없이 S자 필름 심볼만 렌더링하는 인라인 SVG 마크 |
 | `src/components/CourtCanvas.tsx` | 미리보기 프레임(또는 YouTube 썸네일·로컬 참고 스크린샷) 위 클릭·드래그 코트 4점 + 네트 2점 Canvas 편집기 |
 | `src/components/NewJobWizard.tsx` | 2단계 작업 생성 마법사(영상 업로드·YouTube 입력 → 워커 선택·고급 옵션 → 코트 지정 → 분석 시작) |
 | `src/components/CandidatePicker.tsx` | 추천 배지가 표시된 후보 클립 그리드와 선택 조합 즉시 합본 생성(`POST /api/jobs/{id}/reel`) |
@@ -48,9 +48,10 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 
 ### 4. 브랜드 아이콘과 웹 앱 자산 (`public/`)
 
-- 순백(`#FFFFFF`) 배경 중앙에 S자 필름과 메인 하이라이트 클립(`▶`)을 에메랄드–스카이 블루 그라데이션으로 배치한 브랜드 아이콘을 사용합니다.
-- `public/favicon.svg`와 `public/favicon.ico`(16·32·48px)는 다크·라이트 브라우저 탭 모두에서 구분되도록 둥근 모서리(`rx="24"`) 순백 타일을 사용하고, `public/apple-touch-icon.png`(180px)·`public/icon-192.png`·`public/icon-512.png`는 홈 화면과 PWA 마스크 크롭을 위해 모서리 투명 영역이 없는 순백 사각형으로 생성했습니다.
-- 로그인·로딩·오류 카드와 상단 바는 `BrandMark.tsx`가 동일한 벡터 심볼을 인라인 SVG로 렌더링하며, `npm run build` 시 `public/` 자산이 `frontend/dist/` 루트로 복사되어 `backend/app/main.py`의 허용 목록 정적 라우트 6종으로 Same-Origin 서빙됩니다.
+- 에메랄드–스카이 블루 그라데이션의 S자 필름과 중앙 메인 하이라이트 클립(`▶`) 심볼을 브랜드 아이콘으로 사용합니다.
+- 홈 화면과 PWA 앱 아이콘(`public/apple-touch-icon.png` 180px, `public/icon-192.png`, `public/icon-512.png`)만 마스크 크롭에 대응하도록 순백(`#FFFFFF`) 여백 배경을 유지합니다.
+- 브라우저 파비콘(`public/favicon.svg`, `public/favicon.ico` 16·32·48px), UI 브랜드 마크(`BrandMark.tsx`), README는 배경과 테두리 없이 중앙 심볼만 투명 배경으로 렌더링합니다.
+- `npm run build` 시 `public/` 자산이 `frontend/dist/` 루트로 복사되어 `backend/app/main.py`의 허용 목록 정적 라우트 6종으로 Same-Origin 서빙됩니다.
 
 ---
 

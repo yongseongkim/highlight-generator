@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="frontend/public/favicon.svg" width="72" alt="highlight-generator icon" />
+  <img src="frontend/public/favicon.svg" width="56" alt="highlight-generator icon" />
 </p>
 
 # highlight-generator
