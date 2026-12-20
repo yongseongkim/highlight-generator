@@ -43,6 +43,8 @@ export interface WorkersResponse {
   configured_targets: string[];
   default_target: WorkerTargetOption;
   fallback_order: string[];
+  pending_jobs?: number;
+  max_cloud_concurrent_jobs?: number;
   windows_online: boolean;
   workers: WorkerHeartbeatInfo[];
 }

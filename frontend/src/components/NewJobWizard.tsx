@@ -26,10 +26,10 @@ interface NewJobWizardProps {
 }
 
 const TARGET_LABELS: Record<WorkerTargetOption, string> = {
-  auto: "자동 선택 (Windows PC → GCP → Tencent)",
-  windows: "집 Windows PC (RTX · $0)",
-  gcp: "GCP Batch Spot (서울 L4)",
-  tencent: "Tencent Cloud Spot (서울 T4)",
+  auto: "빠르게 (집 PC 우선 · 오프라인 시 클라우드 자동)",
+  windows: "천천히 · 무료 대기 (집 Windows PC 켜질 때 처리)",
+  gcp: "클라우드 즉시 (GCP Spot L4/T4)",
+  tencent: "클라우드 즉시 (Tencent Spot T4)",
   local: "로컬 머신 직접 실행 (MPS/CUDA)",
 };
 
@@ -170,7 +170,7 @@ export function NewJobWizard({
       return;
     }
     setError(null);
-    setBusyPhase("워커에 하이라이트 추출 작업을 제출하는 중...");
+    setBusyPhase("하이라이트 작업을 대기열에 등록하는 중...");
     try {
       const started = await startJob(activeJob.id, payload);
       onJobUpdated(started);
@@ -310,7 +310,7 @@ export function NewJobWizard({
             </label>
 
             <label className="field">
-              <span>실행 워커</span>
+              <span>처리 방식</span>
               <select
                 value={effectiveTarget}
                 onChange={(e) => setTarget(e.target.value as WorkerTargetOption)}
@@ -321,7 +321,7 @@ export function NewJobWizard({
                     {opt === "windows" && workers
                       ? workers.windows_online
                         ? " — 온라인"
-                        : " — 오프라인"
+                        : " — 오프라인 (대기 예약 가능)"
                       : ""}
                   </option>
                 ))}
@@ -425,7 +425,7 @@ export function NewJobWizard({
 
           <div className="start-bar">
             <label className="field inline-target">
-              <span>실행 워커</span>
+              <span>처리 방식</span>
               <select
                 value={effectiveTarget}
                 onChange={(e) => setTarget(e.target.value as WorkerTargetOption)}

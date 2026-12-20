@@ -19,8 +19,9 @@
 
 ## 전체 시스템 구조
 
-웹 실행 계층은 로컬 머신 단독 실행과 클라우드 인스턴스 + 원격 GPU(홈 Windows PC · GCP 동아시아 멀티 리전 L4→T4 Spot · Tencent T4 Spot) 구성을 같은 코드와 UI로 지원합니다.
-현재 `worker/`, `backend/`, `frontend/`를 모두 구현했으며, 실제 클라우드 운영 시에는 오브젝트 스토리지(현재 OCI PAR 지원) CORS·GCP 리전별 GPU 쿼터·OAuth 프로덕션 전환·`sops` 시크릿을 연결합니다.
+웹 실행 계층은 로컬 개발 환경과 클라우드 운영 환경 모두 PostgreSQL 대기열(`jobs` 테이블 `status = QUEUED`)을 중심으로 동작합니다.
+웹 API(`POST /api/jobs/{id}/start`)는 클라우드 API를 직접 호출하거나 PAR URL을 미리 만들지 않고 코트 좌표와 실행 옵션(`start_params`)만 DB에 기록합니다.
+이후 로컬/Windows 폴링 워커(`worker/poll_agent.py`)와 주기적 클라우드 디스패처(`CloudJobDispatcher`)가 `FOR UPDATE SKIP LOCKED`로 작업을 선점하고, 실제 실행 직전에 단기 PAR URL(로컬은 HMAC 서명 URL, 운영은 OCI PAR)을 발급합니다.
 
 ```text
               Browser (Video / YouTube / 4-pt Court)
@@ -30,48 +31,61 @@
 | WEB UI (frontend/ -> frontend/dist/)                            |
 |   App, NewJobWizard, CourtCanvas, CandidatePicker               |
 +-----------------------------------------------------------------+
-                                 | request
+                                 | HTTP (upload, /start, /jobs)
                                  v
 +-----------------------------------------------------------------+
-| CONTROL PLANE (backend/ -- Local or Cloud Instance)             |
-|   main.py, auth.py, preview.py, storage.py                      |
-|   runner.py (WorkerRouter, GcpJobReconciler)                    |
+| WEB API (backend/app/main.py -- Local or Cloud Instance)        |
+|   auth.py, preview.py, storage.py (Local Signed PAR / OCI PAR)  |
+|   POST /start -> saves court & start_params, status=QUEUED only |
 +-----------------------------------------------------------------+
-            | persist                          | dispatch
-            v                                  v
-       PostgreSQL          +--------------------------------------+
- jobs, worker_heartbeats   | TARGETS (worker/dispatch.py)         |
-                           |   LocalWorkerDispatcher              |
-                           |   poll_agent.py (windows)            |
-                           |   GcpBatchDispatcher                 |
-                           |   TencentSpotDispatcher              |
-                           +--------------------------------------+
-                                               | run
-                                               v
-                           +--------------------------------------+
-                           | WORKER (worker/)                     |
-                           |   run_job.py                         |
-                           |   highlight/detect.py                |
-                           |   highlight/plays.py                 |
-                           |   packaging.py                       |
-                           +--------------------------------------+
-                                               | upload
-                                               v
-                            Local Disk / Cloud Object Storage (PAR)
-                                               | read
-                                               v
+                                 | INSERT / UPDATE (no cloud API)
+                                 v
++-----------------------------------------------------------------+
+| POSTGRESQL (jobs queue + worker_heartbeats)                     |
+|   Single Source of Truth -- FOR UPDATE SKIP LOCKED              |
++-----------------+---------------------------------+-------------+
+                  ^                                 ^
+                  | pull (/api/worker/claim)        | poll QUEUED
+                  | mint PAR at claim time          | (every 15s)
+                  |                                 |
++-----------------+-----------------+  +------------+-------------+
+| LOCAL / WINDOWS POLL AGENT        |  | CLOUD DISPATCHER         |
+| (worker/poll_agent.py)            |  | (runner.py, dispatcher)  |
+|  - claims windows / auto jobs     |  |  - ignores windows-only  |
+|  - runs on localhost or HTTPS     |  |  - GCP Spot L4/T4, TC T4 |
+|  - CUDA (RTX) or MPS (Mac)        |  |  - GcpJobReconciler      |
+|  - reports /api/worker/complete   |  |  - stale lease reclaim   |
++-----------------+-----------------+  +------------+-------------+
+                  | run worker/run_job.py           | run container
+                  v                                 v
++-----------------------------------------------------------------+
+| WORKER ENGINE (worker/run_job.py -> worker/highlight/)          |
+|   detect.py (YOLO11-pose, SAM3/YOLOE, TrackNetV3, Audio DSP)    |
+|   plays.py (scoring, VLM rerank, MP4 export) -> result.tar      |
++-----------------------------------------------------------------+
+                                 | PUT result.tar (PAR)
+                                 v
+                Local Disk / Cloud Object Storage (PAR)
+                                 | read
+                                 v
 +-----------------------------------------------------------------+
 | RESULT PUBLISHER (backend/app/publisher.py)                     |
-|   safe_extract_tar, LocalFolderPublisher                        |
-|   GoogleDrivePublisher                                          |
+|   safe_extract_tar, LocalFolderPublisher, GoogleDrivePublisher  |
 +-----------------------------------------------------------------+
                                  | publish
                                  v
                 Local Folder / Private Google Drive
 ```
 
-- 로컬 모드(`STORAGE_MODE=local`, `WORKER_DEFAULT_TARGET=local`): Docker PostgreSQL과 로컬 디스크·로컬 GPU(`mps`/`cuda:0`)만 사용해 클라우드 계정 없이 전체 웹 흐름을 실행합니다.
-- 클라우드 모드(`STORAGE_MODE=oci`, `WORKER_DEFAULT_TARGET=auto`): `windows`(홈 PC 아웃바운드 폴링) → `gcp`(서울·도쿄·오사카·대만 L4→T4 Spot + `GcpJobReconciler` 자동 완료·전환) → `tencent`(서울 T4 Spot) 순으로 작업을 배정하고 비공개 Google Drive에 결과를 발행합니다.
+### 작업 처리 방식 3가지
+
+웹 UI에서 작업을 시작할 때 원하는 처리 방식을 선택할 수 있습니다.
+
+| UI 옵션 | `requested_target` | 동작 방식 |
+| --- | --- | --- |
+| 빠르게 (기본) | `auto` | 집 Windows PC가 온라인이면 `AUTO_CLOUD_GRACE_S`(기본 30초) 동안 우선 배정하고, 오프라인이거나 유예가 지나면 `CloudJobDispatcher`가 클라우드 Spot(GCP → Tencent)으로 제출합니다. |
+| 천천히 · 무료 대기 | `windows` | `CloudJobDispatcher`가 절대 건드리지 않습니다. 집 Windows PC가 꺼져 있어도 실패하지 않고 `QUEUED`로 대기하다가, PC에서 폴링 워커를 켜면 순서대로 가져가 무료로 처리합니다. |
+| 클라우드 즉시 | `gcp` / `tencent` | 집 PC를 쓰지 않고 `CloudJobDispatcher`가 `MAX_CLOUD_CONCURRENT_JOBS`(기본 1) 한도 안에서 순차적으로 클라우드 Spot에 제출합니다. |
 
 ## 디렉터리 안내
 
@@ -80,7 +94,7 @@
 | 경로 | 역할 | 상세 문서 |
 | --- | --- | --- |
 | `worker/` | 핵심 비전·하이라이트 엔진(`worker/highlight/`), CLI, YouTube/PAR 실행기, 멀티 타깃 라우터, Windows 폴링 에이전트, CUDA Docker 이미지 | [worker/README.md](worker/README.md) |
-| `backend/` | FastAPI + PostgreSQL API 서버, Google 로그인 허용 목록, 로컬/OCI PAR 스토리지, 비공개 Google Drive 업로더, `sops` 시크릿 | [backend/README.md](backend/README.md) |
+| `backend/` | FastAPI + PostgreSQL API 서버, Google 로그인 허용 목록, 로컬 서명 PAR/OCI PAR 스토리지, 단독 클라우드 디스패처(`app.dispatcher`), 비공개 Google Drive 업로더, `sops` 시크릿 | [backend/README.md](backend/README.md) |
 | `frontend/` | Vite + React + TypeScript 정적 웹 UI, 브랜드·파비콘·PWA 아이콘 자산, 코트 4점 Canvas 검증, 후보 선택·작업 모니터링 | [frontend/README.md](frontend/README.md) |
 | `benchmark/` | Mac 실측 벤치마크 요약·비교 결과와 측정 스크립트(`benchmark/scripts/`) | [benchmark/README.md](benchmark/README.md) |
 | `SPEC.md` | 포즈 독립 탐색(`highlight-discover`) 모듈·한도·입출력 계약 | [SPEC.md](SPEC.md) |
@@ -89,9 +103,135 @@
 
 개발 지침과 불변 규칙은 루트 [AGENTS.md](AGENTS.md)와 각 하위 디렉터리의 `AGENTS.md`에 영문으로 정리했습니다.
 
-## 빠른 시작
+## 사전 준비
 
-### 로컬 CLI로 영상 분석
+- Python 3.10 이상과 `uv`
+- Node.js 20 이상과 `npm` (웹 프론트엔드 빌드용)
+- Docker (로컬 PostgreSQL 16 실행용)
+- `ffmpeg` (미리보기 1프레임 추출, 클립 자르기, 커스텀 합본 생성)
+- 모델 체크포인트 (`models/`):
+  - `models/yolo11s-pose.pt` (필수; 최초 실행 시 Ultralytics가 내려받거나 미리 배치)
+  - `models/sam3.pt` (기본 상세 분석 `detail_backend=sam3` 사용 시 필수; 포즈 전용 `none` 모드는 불필요)
+  - 선택 체크포인트와 다운로드 절차는 [worker/README.md](worker/README.md)를 참고하세요.
+
+## 실행 방법
+
+### 1. 로컬 개발: 백엔드 + 폴링 워커 분리 실행 (권장 · 운영과 동일 구조)
+
+클라우드 계정(OCI·GCP·Google Drive) 없이도 운영과 같은 `localhost` 폴링 구조로 전체 웹 흐름을 실행할 수 있습니다.
+
+1. 의존성 설치 및 프론트엔드 정적 빌드
+
+```sh
+docker compose -f backend/docker-compose.yml up -d
+uv sync --frozen
+uv sync --directory backend
+npm --prefix frontend install && npm --prefix frontend run build
+```
+
+2. `backend/.env` 작성 (`backend/.env.example` 복사 후 아래 값 확인)
+
+```env
+DATABASE_URL=postgresql://highlight:highlight_dev_password@127.0.0.1:5432/highlight
+AUTH_MODE=local
+STORAGE_MODE=local
+PUBLISHER_MODE=local
+PUBLIC_BASE_URL=http://127.0.0.1:8000
+WORKER_DEFAULT_TARGET=windows
+WORKER_TOKEN=dev-worker-token
+```
+
+3. 터미널 1: 백엔드 웹 서버 실행
+
+- macOS / Linux:
+
+```sh
+PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
+```
+
+- Windows PowerShell:
+
+```powershell
+$env:PYTHONPATH = "."
+uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
+```
+
+4. 터미널 2: 폴링 워커(`worker.poll_agent`) 실행
+
+- Windows PC (NVIDIA CUDA):
+
+```powershell
+uv run python -m worker.poll_agent `
+  --backend-url http://127.0.0.1:8000 `
+  --worker-token dev-worker-token `
+  --worker-id local-windows `
+  --device cuda:0 `
+  --poll-interval 5
+```
+
+- macOS (Apple Silicon MPS):
+
+```sh
+uv run python -m worker.poll_agent \
+  --backend-url http://127.0.0.1:8000 \
+  --worker-token dev-worker-token \
+  --worker-id local-mac \
+  --device mps \
+  --poll-interval 5
+```
+
+5. 브라우저에서 `http://127.0.0.1:8000`을 열어 영상을 올리고 코트 4꼭짓점을 지정한 뒤 시작합니다.
+   워커가 꺼져 있어도 작업이 `집 PC 대기 중 (무료)` 상태로 DB에 쌓이고, 워커를 켜면 즉시 가져가 처리한 뒤 결과를 로컬에 발행합니다.
+   같은 공유기의 다른 PC(예: Mac 백엔드 + Windows RTX 워커)로 붙일 때는 `PUBLIC_BASE_URL=http://<백엔드_LAN_IP>:8000`으로 두고 워커에 `--allow-http`를 추가합니다.
+
+### 2. 로컬 단일 프로세스 간편 실행 (`target=local`)
+
+폴링 워커 터미널을 따로 띄우지 않고 한 프로세스에서 바로 돌리려면 `backend/.env`를 아래처럼 설정합니다.
+
+```env
+STORAGE_MODE=local
+PUBLISHER_MODE=local
+WORKER_DEFAULT_TARGET=local
+LOCAL_WORKER_DEVICE=mps   # Windows NVIDIA GPU는 cuda:0
+```
+
+이후 위 1단계·3단계처럼 PostgreSQL과 `uvicorn`만 띄우고 `http://127.0.0.1:8000`에서 바로 실행합니다.
+
+### 3. 운영 배포: 클라우드 백엔드 + 집 Windows PC / GCP Spot 연결
+
+운영 환경에서는 백엔드만 프로덕션 도메인(`https://<YOUR_DOMAIN>`)과 OCI Object Storage(`STORAGE_MODE=oci`)·비공개 Google Drive(`PUBLISHER_MODE=gdrive`)로 두고, 집 Windows PC 워커는 `--backend-url`과 `--worker-token`만 운영 값으로 바꿔 실행합니다.
+
+1. 클라우드 인스턴스 백엔드 실행 (`sops` 시크릿 주입)
+
+```sh
+SOPS_AGE_KEY_FILE=/etc/highlight/age.key \
+  sops exec-env backend/secrets.enc.env \
+  'PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000'
+```
+
+- 웹 API 컨테이너에서 GCP/Tencent 자격증명을 완전히 분리하고 싶다면 웹 API에는 `ENABLE_IN_PROCESS_DISPATCHER=false`와 `ENABLED_TARGETS=windows,gcp`만 두고, 클라우드 디스패처·감시 루프를 별도 프로세스나 크론으로 실행합니다.
+
+```sh
+SOPS_AGE_KEY_FILE=/etc/highlight/age.key \
+  sops exec-env backend/secrets.enc.env \
+  'PYTHONPATH=. uv run --directory backend python -m app.dispatcher --interval 15'
+```
+
+2. 집 Windows PC 폴링 워커 실행 (아웃바운드 HTTPS 443만 사용, 포트포워딩 불필요)
+
+```powershell
+uv run python -m worker.poll_agent `
+  --backend-url https://<YOUR_DOMAIN> `
+  --worker-token "<PROD_WORKER_TOKEN>" `
+  --worker-id home-windows-rtx `
+  --gpu-name "RTX 4060 Ti" `
+  --device cuda:0 `
+  --poll-interval 10
+```
+
+세부 운영 설정(OCI 버킷 CORS, Google OAuth, 본인 Drive `drive.file` Refresh Token 발급, GCP Batch Spot 이미지 빌드)은 [backend/README.md](backend/README.md)와 [worker/README.md](worker/README.md)를 참고하세요.
+
+### 4. 로컬 CLI로 영상 직접 분석 (웹·DB 없이)
 
 ```sh
 uv sync --frozen
@@ -106,18 +246,20 @@ uv run highlight-plays data/game.mp4 --sport badminton --motion-seeds \
 NVIDIA GPU 환경에서는 `--device cuda:0`을 사용합니다.
 `sam3.pt` 준비, `court.json` 작성, 전체 CLI 옵션과 벤치마크 방법은 [worker/README.md](worker/README.md)를 참고하세요.
 
-### 로컬에서 웹 앱 전체 실행
+## 테스트 실행
 
 ```sh
-docker compose -f backend/docker-compose.yml up -d
-uv sync --frozen
-uv sync --directory backend && cp backend/.env.example backend/.env
-npm --prefix frontend install && npm --prefix frontend run build
-PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
-```
+# 코어 · 워커 · 경계/계약 테스트 (모델 추론 없음)
+uv run python -m unittest discover -s tests -v
 
-`http://127.0.0.1:8000`에서 로그인·업로드·코트 4점 지정·로컬 워커 실행까지 바로 확인할 수 있습니다.
-OCI + 원격 GPU(Windows PC · GCP Spot · Tencent Spot) 연결과 `sops` 시크릿 설정은 [backend/README.md](backend/README.md)와 [worker/README.md](worker/README.md)를 참고하세요.
+# 백엔드 API · 큐 · 디스패처 테스트
+PYTHONPATH=. uv run --directory backend python -m unittest discover -s tests -v
+
+# 프론트엔드 타입 검사 · 단위 테스트 · 프로덕션 빌드
+npm --prefix frontend run typecheck
+npm --prefix frontend test
+npm --prefix frontend run build
+```
 
 ## 현재 한계
 

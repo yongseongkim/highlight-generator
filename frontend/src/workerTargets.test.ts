@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { resolveSelectedTarget, resolveTargetOptions } from "./workerTargets";
+import {
+  describePendingQueueLabel,
+  resolveSelectedTarget,
+  resolveTargetOptions,
+} from "./workerTargets";
 
 describe("workerTargets", () => {
   it("exposes only local without auto when no remote targets are configured", () => {
@@ -18,5 +22,12 @@ describe("workerTargets", () => {
 
   it("falls back to local when available target list is empty", () => {
     expect(resolveTargetOptions([])).toEqual(["local"]);
+  });
+
+  it("describes unassigned pending queue policies clearly", () => {
+    expect(describePendingQueueLabel("windows", null)).toBe("집 PC 대기 중 (무료)");
+    expect(describePendingQueueLabel("gcp", null)).toBe("클라우드 순서 대기 중");
+    expect(describePendingQueueLabel("auto", null)).toBe("대기열 등록됨 (자동 배정)");
+    expect(describePendingQueueLabel("auto", "local")).toBe("워커 대기 중");
   });
 });

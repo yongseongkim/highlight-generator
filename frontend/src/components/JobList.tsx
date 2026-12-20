@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { formatClock } from "../candidateSelection";
 import type { JobRecord, JobStatus, MeResponse } from "../types";
+import { describePendingQueueLabel } from "../workerTargets";
 import { CandidatePicker } from "./CandidatePicker";
 
 interface JobListProps {
@@ -24,10 +25,10 @@ const STATUS_META: Record<JobStatus, { label: string; tone: string }> = {
 
 const TARGET_BADGE: Record<string, string> = {
   windows: "Windows PC",
-  gcp: "GCP L4 Spot",
-  tencent: "Tencent T4 Spot",
+  gcp: "GCP Spot",
+  tencent: "Tencent Spot",
   local: "로컬 GPU",
-  auto: "자동",
+  auto: "빠르게 (자동)",
 };
 
 function formatDateTime(iso: string): string {
@@ -64,8 +65,15 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
       ) : (
         <div className="job-list">
           {jobs.map((job) => {
-            const meta = STATUS_META[job.status] ?? { label: job.status, tone: "neutral" };
-            const targetLabel = TARGET_BADGE[job.assigned_target ?? job.requested_target] ?? job.requested_target;
+            const baseMeta = STATUS_META[job.status] ?? { label: job.status, tone: "neutral" };
+            const statusLabel =
+              job.status === "QUEUED"
+                ? describePendingQueueLabel(job.requested_target, job.assigned_target)
+                : baseMeta.label;
+            const targetLabel =
+              !job.assigned_target && job.requested_target === "windows"
+                ? "집 PC 대기 (무료)"
+                : (TARGET_BADGE[job.assigned_target ?? job.requested_target] ?? job.requested_target);
             const clipUrls = job.result?.clip_urls ?? [];
             const candidates = job.result?.candidates ?? [];
             const customReels = job.result?.custom_reels ?? [];
@@ -76,7 +84,7 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
                 <div className="job-top">
                   <div className="job-title-group">
                     <h3>{job.title}</h3>
-                    <span className={`pill pill-${meta.tone}`}>{meta.label}</span>
+                    <span className={`pill pill-${baseMeta.tone}`}>{statusLabel}</span>
                     <span className="pill pill-outline">{targetLabel}</span>
                     {job.detail_backend === "none" ? (
                       <span className="pill pill-outline">포즈 전용</span>
@@ -96,7 +104,8 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
                   {job.assigned_worker_id && <span>워커 ID: {job.assigned_worker_id}</span>}
                 </div>
 
-                {job.dispatch_attempts.length > 1 && (
+                {(job.dispatch_attempts.length > 1 ||
+                  (job.status === "QUEUED" && job.dispatch_attempts.length > 0)) && (
                   <p className="muted small">
                     라우팅 이력: {job.dispatch_attempts.map(([t, r]) => `${t}(${r})`).join(" → ")}
                   </p>

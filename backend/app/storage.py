@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 from pathlib import Path
 import shutil
 import sys
+import time
 from typing import AsyncIterator, Protocol
 
 from app.config import REPO_ROOT, Settings
@@ -61,14 +64,53 @@ class LocalDiskStorage:
 
     mode = "local"
 
-    def __init__(self, *, data_dir: Path, public_base_url: str) -> None:
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        public_base_url: str,
+        transfer_secret: str = "",
+        par_ttl_minutes: int = 60,
+    ) -> None:
         self.data_dir = data_dir.resolve()
         self.public_base_url = public_base_url.rstrip("/")
+        self.transfer_secret = transfer_secret.strip()
+        self.par_ttl_minutes = max(1, int(par_ttl_minutes))
         self.uploads_dir = self.data_dir / "uploads"
         self.results_dir = self.data_dir / "results"
         self.previews_dir = self.data_dir / "previews"
         for d in (self.uploads_dir, self.results_dir, self.previews_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def supports_signed_local_par(self) -> bool:
+        return bool(self.transfer_secret)
+
+    def sign_local_par(self, job_id: str, action: str, exp: int) -> str:
+        if not self.transfer_secret:
+            raise RuntimeError("WORKER_TOKEN is required to sign local worker transfer URLs")
+        msg = f"{job_id}:{action}:{exp}".encode("utf-8")
+        return hmac.new(self.transfer_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+    def verify_local_par(
+        self,
+        job_id: str,
+        action: str,
+        exp: int,
+        sig: str,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        if not self.transfer_secret or not sig:
+            return False
+        current = int(time.time()) if now is None else now
+        if exp < current:
+            return False
+        expected = self.sign_local_par(job_id, action, exp)
+        return hmac.compare_digest(expected, sig)
+
+    def resolve_local_file(self, storage_key: str) -> Path:
+        return self._resolve_key(storage_key)
 
     def _resolve_key(self, key: str) -> Path:
         candidate = (self.data_dir / key).resolve()
@@ -121,14 +163,27 @@ class LocalDiskStorage:
         video_name: str,
         remote_worker: bool,
     ) -> WorkerIoBinding:
-        if remote_worker:
-            raise RuntimeError(
-                "STORAGE_MODE=local cannot supply PAR URLs to remote cloud/Windows workers; "
-                "use STORAGE_MODE=oci or target=local"
-            )
         result_key = f"results/{job_id}/result.tar"
         result_path = self._resolve_key(result_key)
         result_path.parent.mkdir(parents=True, exist_ok=True)
+        if remote_worker:
+            if not self.transfer_secret:
+                raise RuntimeError(
+                    "STORAGE_MODE=local requires WORKER_TOKEN to issue signed local transfer URLs "
+                    "for polling workers (or use STORAGE_MODE=oci / target=local)"
+                )
+            exp = int(time.time()) + self.par_ttl_minutes * 60
+            input_par_url: str | None = None
+            if input_key:
+                read_sig = self.sign_local_par(job_id, "read", exp)
+                input_par_url = f"{self.public_base_url}/api/worker/jobs/{job_id}/input?exp={exp}&sig={read_sig}"
+            write_sig = self.sign_local_par(job_id, "write", exp)
+            result_par_url = f"{self.public_base_url}/api/worker/jobs/{job_id}/result?exp={exp}&sig={write_sig}"
+            return WorkerIoBinding(
+                input_par_url=input_par_url,
+                result_key=result_key,
+                result_par_url=result_par_url,
+            )
         input_file = self._resolve_key(input_key) if input_key else None
         return WorkerIoBinding(
             input_file=input_file,
@@ -274,3 +329,17 @@ class OciParStorage:
             except Exception:
                 # Best-effort cleanup; OCI bucket 1-day lifecycle rule acts as safety net.
                 continue
+
+
+def build_storage(settings: Settings) -> StorageAdapter:
+    """Instantiate the configured StorageAdapter without coupling callers to FastAPI."""
+    if settings.storage_mode == "oci":
+        return OciParStorage(settings)
+    if settings.storage_mode == "local":
+        return LocalDiskStorage(
+            data_dir=settings.local_data_dir,
+            public_base_url=settings.public_base_url,
+            transfer_secret=settings.worker_token,
+            par_ttl_minutes=settings.oci_par_ttl_minutes,
+        )
+    raise ValueError(f"Unsupported STORAGE_MODE: {settings.storage_mode!r}")

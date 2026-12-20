@@ -10,7 +10,9 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from typing import Any, Callable
 
 import httpx
@@ -18,6 +20,7 @@ import httpx
 from app.config import REPO_ROOT, Settings
 from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, utcnow
+from app.publisher import ResultPublisher
 from app.storage import StorageAdapter
 
 if str(REPO_ROOT) not in sys.path:
@@ -29,7 +32,6 @@ from worker.contracts import (  # noqa: E402
     DEFAULT_MAX_HIGHLIGHTS,
 )
 from worker.dispatch import (  # noqa: E402
-    DispatchResult,
     GcpBatchConfig,
     GcpBatchDispatcher,
     LocalWorkerDispatcher,
@@ -70,37 +72,6 @@ def is_gcp_spot_unavailable_text(text: str) -> bool:
     if any(token in upper for token in _GCP_SPOT_UNAVAILABLE_TOKENS):
         return True
     return "ACCELERATOR" in upper and ("NOT AVAILABLE" in upper or "NOT FOUND" in upper or "DOES NOT EXIST" in upper)
-
-
-class PostgresWindowsDispatcher:
-    """Windows PC pull-queue dispatcher backed directly by PostgreSQL jobs & heartbeats."""
-
-    target = "windows"
-
-    def __init__(self, repo: JobRepository, *, heartbeat_ttl_s: float = 90.0, device: str = "cuda:0") -> None:
-        self.repo = repo
-        self.heartbeat_ttl_s = heartbeat_ttl_s
-        self.device = device
-
-    def is_available(self) -> bool:
-        return self.repo.has_online_worker(self.target, ttl_s=self.heartbeat_ttl_s)
-
-    def submit(self, spec: WorkerJobSpec) -> DispatchResult:
-        if not self.is_available():
-            raise TargetUnavailableError("No online Windows PC worker heartbeat")
-        if spec.input_file is not None:
-            raise ValueError("Windows remote worker requires input_par_url or youtube_url, not input_file")
-        if spec.result_par_url is None:
-            raise ValueError("Windows remote worker requires result_par_url")
-        env = spec.to_worker_env(target=self.target, device=self.device)
-        self.repo.enqueue_for_worker(spec.job_id, self.target, env)
-        return DispatchResult(
-            target=self.target,
-            job_id=spec.job_id,
-            status="queued",
-            remote_ref=f"windows-db-queue:{spec.job_id}",
-            payload={"summary": spec.to_redacted_summary()},
-        )
 
 
 class GcpBatchHttpClient:
@@ -287,14 +258,18 @@ class TencentCvmHttpClient:
 
 def build_worker_router(
     settings: Settings,
-    repo: JobRepository,
+    repo: JobRepository | None = None,
     *,
     local_command_runner=None,
     local_verify_checkpoints: bool = True,
     gcp_client: GcpBatchHttpClient | None = None,
     tencent_client: TencentCvmHttpClient | None = None,
 ) -> WorkerRouter:
-    """Assemble configured dispatchers for local, Windows PC, GCP Batch, and Tencent Spot."""
+    """Assemble configured push dispatchers for local, GCP Batch, and Tencent Spot.
+
+    Windows PC polling workers pull directly from PostgreSQL `QUEUED` rows via `/api/worker/claim`.
+    """
+    _ = repo
     dispatchers: dict[str, WorkerDispatcher] = {
         "local": LocalWorkerDispatcher(
             device=settings.local_worker_device,
@@ -302,11 +277,6 @@ def build_worker_router(
             python_executable=settings.local_worker_python or None,
             command_runner=local_command_runner,
             verify_checkpoints=local_verify_checkpoints,
-        ),
-        "windows": PostgresWindowsDispatcher(
-            repo,
-            heartbeat_ttl_s=settings.windows_heartbeat_ttl_s,
-            device="cuda:0",
         ),
     }
 
@@ -347,6 +317,260 @@ def build_worker_router(
     return WorkerRouter(dispatchers, default_order=settings.worker_fallback_order)
 
 
+def build_worker_job_spec(
+    job: JobRecord,
+    *,
+    settings: Settings,
+    storage: StorageAdapter,
+    remote_worker: bool,
+) -> tuple[WorkerJobSpec, str]:
+    """Mint fresh worker I/O bindings (PAR URLs or local paths) and assemble WorkerJobSpec."""
+    if not job.court_json:
+        raise ValueError(f"Cannot build worker spec for job {job.id} without stored court_json")
+    io_binding = storage.prepare_worker_io(
+        job_id=job.id,
+        input_key=job.storage_input_key if job.source_type == "upload" else None,
+        video_name=job.video_name,
+        remote_worker=remote_worker,
+    )
+    params = job.start_params or {}
+    spec = WorkerJobSpec(
+        job_id=job.id,
+        court_config=job.court_json,
+        input_par_url=io_binding.input_par_url if job.source_type == "upload" else None,
+        youtube_url=job.source_youtube_url if job.source_type == "youtube" else None,
+        input_file=io_binding.input_file if job.source_type == "upload" else None,
+        result_par_url=io_binding.result_par_url,
+        output_tar=io_binding.output_tar,
+        video_name=job.video_name,
+        sport=job.sport,
+        detail_backend=job.detail_backend,
+        shuttle_model=settings.worker_shuttle_model or None,
+        enable_audio=settings.worker_enable_audio,
+        pose_batch_size=settings.worker_pose_batch_size,
+        pose_tensorrt=settings.worker_pose_tensorrt,
+        video_encoder=settings.worker_video_encoder,
+        vlm_api_url=settings.vlm_api_url or None,
+        vlm_model=settings.vlm_model or None,
+        vlm_api_key=settings.vlm_api_key or None,
+        vlm_top_k=settings.vlm_top_k,
+        max_highlights=int(params.get("max_highlights", DEFAULT_MAX_HIGHLIGHTS)),
+        highlight_budget=float(params.get("highlight_budget", DEFAULT_HIGHLIGHT_BUDGET_S)),
+        max_candidate_clips=int(params.get("max_candidate_clips", DEFAULT_MAX_CANDIDATE_CLIPS)),
+        motion_before=float(params.get("motion_before", 12.0)),
+        motion_after=float(params.get("motion_after", 8.0)),
+        seed_percentile=float(params.get("seed_percentile", 95.0)),
+        allow_http=(
+            (storage.mode == "local" and settings.public_base_url.startswith("http://"))
+            or settings.public_base_url.startswith("http://127.0.0.1")
+            or settings.public_base_url.startswith("http://localhost")
+        ),
+    )
+    return spec, io_binding.result_key
+
+
+def finalize_job_result(
+    job_id: str,
+    *,
+    repo: JobRepository,
+    storage: StorageAdapter,
+    publisher: ResultPublisher,
+) -> JobRecord:
+    """Unpack result.tar, publish (local or private Google Drive), and delete temp buffer."""
+    job = repo.get_job(job_id)
+    if job is None:
+        raise KeyError(f"Job not found: {job_id}")
+    if not job.storage_result_key:
+        return repo.update_job(job_id, status=JobStatus.FAILED, error_message="Missing storage_result_key")
+
+    repo.update_job(job_id, status=JobStatus.PUBLISHING, worker_env=None)
+    work_dir = Path(tempfile.mkdtemp(prefix=f"hl-publish-{job_id}-"))
+    try:
+        tar_path = storage.materialize_result_tar(job.storage_result_key, work_dir / "result.tar")
+        manifest, publish_result = publisher.publish(job, tar_path, work_dir)
+        updated = repo.update_job(
+            job_id,
+            status=JobStatus.DONE,
+            manifest_json=manifest,
+            publish_result=publish_result,
+            error_message=None,
+            worker_env=None,
+        )
+        storage.cleanup_job_temp(
+            input_key=job.storage_input_key,
+            result_key=job.storage_result_key,
+        )
+        return updated
+    except Exception as exc:
+        safe_err = redact_text_urls(f"{type(exc).__name__}: {exc}")
+        return repo.update_job(
+            job_id,
+            status=JobStatus.FAILED,
+            error_message=safe_err,
+            worker_env=None,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+class CloudJobDispatcher:
+    """Periodically claim unassigned QUEUED jobs and dispatch them to cloud Spot targets.
+
+    Jobs with `requested_target == "windows"` are never touched here so users can queue
+    zero-cost home-PC jobs safely even while their Windows PC is powered off.
+    """
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        repo: JobRepository,
+        storage: StorageAdapter,
+        router: WorkerRouter,
+        clock: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self.settings = settings
+        self.repo = repo
+        self.storage = storage
+        self.router = router
+        self.clock = clock
+
+    def _configured_cloud_targets(self) -> tuple[str, ...]:
+        ordered = [
+            t
+            for t in self.settings.worker_fallback_order
+            if t not in {"windows", "local"} and t in self.router.dispatchers
+        ]
+        for t in self.router.dispatchers:
+            if t not in {"windows", "local"} and t not in ordered:
+                ordered.append(t)
+        return tuple(ordered)
+
+    def _auto_cloud_order(self) -> tuple[str, ...]:
+        return tuple(
+            t
+            for t in self.settings.worker_fallback_order
+            if t not in {"windows", "local"} and t in self.router.dispatchers
+        )
+
+    def dispatch_once(self) -> tuple[JobRecord | None, bool]:
+        """Claim and submit at most one pending job. Returns `(job, dispatched_ok)`."""
+        configured_cloud = self._configured_cloud_targets()
+        if not configured_cloud:
+            return None, False
+
+        now = self.clock()
+        self.repo.reclaim_stale_dispatching_jobs(
+            max_age_s=self.settings.cloud_dispatch_lease_s,
+            now=now,
+        )
+
+        if self.repo.count_running_jobs() >= self.settings.max_concurrent_jobs:
+            return None, False
+        cloud_running = self.repo.count_running_jobs(targets=(*configured_cloud, "cloud_dispatching"))
+        if cloud_running >= self.settings.max_cloud_concurrent_jobs:
+            return None, False
+
+        auto_cloud_order = self._auto_cloud_order()
+        allowed_targets = list(configured_cloud)
+        windows_online = False
+        if auto_cloud_order:
+            allowed_targets.append("auto")
+            if "windows" in self.settings.worker_fallback_order:
+                windows_online = self.repo.has_online_worker(
+                    "windows",
+                    ttl_s=self.settings.windows_heartbeat_ttl_s,
+                    now=now,
+                )
+        auto_grace_s = self.settings.auto_cloud_grace_s if windows_online else 0.0
+
+        claimed = self.repo.claim_next_pending_job(
+            allowed_requested_targets=tuple(allowed_targets),
+            assigned_target="cloud_dispatching",
+            worker_id="cloud-dispatcher",
+            auto_grace_s=auto_grace_s,
+            retry_backoff_s=self.settings.cloud_retry_backoff_s,
+            now=now,
+        )
+        if claimed is None:
+            return None, False
+
+        prior_attempts = [list(a) for a in (claimed.dispatch_attempts or [])]
+        try:
+            spec, result_key = build_worker_job_spec(
+                claimed,
+                settings=self.settings,
+                storage=self.storage,
+                remote_worker=True,
+            )
+            if claimed.requested_target == "auto":
+                if "windows" in self.settings.worker_fallback_order:
+                    prior_attempts.append(
+                        ["windows", "busy_grace_elapsed" if windows_online else "offline"]
+                    )
+                res = self.router.dispatch(spec, target="auto", fallback_order=auto_cloud_order)
+            else:
+                res = self.router.dispatch(spec, target=claimed.requested_target)
+        except TargetUnavailableError as exc:
+            # Transient Spot capacity exhaustion: return job to QUEUED for backoff retry
+            # or pickup if Windows PC comes online in the meantime.
+            prior_attempts.append(["cloud_dispatcher", redact_text_urls(f"retry_later:{exc}")])
+            released = self.repo.update_job(
+                claimed.id,
+                status=JobStatus.QUEUED,
+                assigned_target=None,
+                assigned_worker_id=None,
+                remote_job_ref=None,
+                dispatch_attempts=prior_attempts,
+                error_message=None,
+                worker_env=None,
+            )
+            return released, False
+        except Exception as exc:
+            safe_err = redact_text_urls(f"{type(exc).__name__}: {exc}")
+            prior_attempts.append(["cloud_dispatcher", "error"])
+            failed = self.repo.update_job(
+                claimed.id,
+                status=JobStatus.FAILED,
+                assigned_target=None,
+                assigned_worker_id=None,
+                remote_job_ref=None,
+                dispatch_attempts=prior_attempts,
+                error_message=safe_err,
+                worker_env=None,
+            )
+            return failed, False
+
+        combined = prior_attempts + [[t, r] for t, r in res.attempts]
+        submitted = self.repo.update_job(
+            claimed.id,
+            status=JobStatus.RUNNING,
+            assigned_target=res.target,
+            assigned_worker_id=None,
+            remote_job_ref=res.remote_ref,
+            storage_result_key=result_key,
+            dispatch_attempts=combined,
+            error_message=None,
+            worker_env=None,
+        )
+        return submitted, True
+
+    def dispatch_pending(self) -> int:
+        """Dispatch pending cloud-eligible jobs up to configured cloud concurrency limits."""
+        dispatched = 0
+        budget = max(1, self.settings.max_cloud_concurrent_jobs)
+        for _ in range(budget):
+            job, ok = self.dispatch_once()
+            if job is None:
+                break
+            if ok:
+                dispatched += 1
+            elif job.status == JobStatus.QUEUED:
+                # Avoid hot-looping on a re-queued Spot capacity failure within the same tick.
+                break
+        return dispatched
+
+
 class GcpJobReconciler:
     """Poll active GCP Batch Spot jobs to auto-publish on success or fail over across regions/GPUs."""
 
@@ -370,41 +594,12 @@ class GcpJobReconciler:
         self.clock = clock
 
     def _build_retry_spec(self, job: JobRecord) -> tuple[WorkerJobSpec, str]:
-        if not job.court_json:
-            raise ValueError("Cannot retry GCP job without stored court_json")
-        io_binding = self.storage.prepare_worker_io(
-            job_id=job.id,
-            input_key=job.storage_input_key if job.source_type == "upload" else None,
-            video_name=job.video_name,
+        return build_worker_job_spec(
+            job,
+            settings=self.settings,
+            storage=self.storage,
             remote_worker=True,
         )
-        spec = WorkerJobSpec(
-            job_id=job.id,
-            court_config=job.court_json,
-            input_par_url=io_binding.input_par_url if job.source_type == "upload" else None,
-            youtube_url=job.source_youtube_url if job.source_type == "youtube" else None,
-            result_par_url=io_binding.result_par_url,
-            video_name=job.video_name,
-            sport=job.sport,
-            detail_backend=job.detail_backend,
-            shuttle_model=self.settings.worker_shuttle_model or None,
-            enable_audio=self.settings.worker_enable_audio,
-            pose_batch_size=self.settings.worker_pose_batch_size,
-            pose_tensorrt=self.settings.worker_pose_tensorrt,
-            video_encoder=self.settings.worker_video_encoder,
-            vlm_api_url=self.settings.vlm_api_url or None,
-            vlm_model=self.settings.vlm_model or None,
-            vlm_api_key=self.settings.vlm_api_key or None,
-            vlm_top_k=self.settings.vlm_top_k,
-            max_highlights=DEFAULT_MAX_HIGHLIGHTS,
-            highlight_budget=DEFAULT_HIGHLIGHT_BUDGET_S,
-            max_candidate_clips=DEFAULT_MAX_CANDIDATE_CLIPS,
-            allow_http=(
-                self.settings.public_base_url.startswith("http://127.0.0.1")
-                or self.settings.public_base_url.startswith("http://localhost")
-            ),
-        )
-        return spec, io_binding.result_key
 
     def _count_tried_gcp_candidates(self, attempts: list[list[str]]) -> int:
         # Count every attempted GCP candidate entry ("gcp:<region>:<gpu>") so duplicate
@@ -529,3 +724,32 @@ class GcpJobReconciler:
                     redact_text_urls(f"{type(exc).__name__}: {exc}"),
                 )
         return handled
+
+
+class CloudControlLoop:
+    """Coordinate periodic cloud dispatching and GCP Batch reconciliation in one safe tick."""
+
+    def __init__(
+        self,
+        *,
+        dispatcher: CloudJobDispatcher | None = None,
+        reconciler: GcpJobReconciler | None = None,
+    ) -> None:
+        self.dispatcher = dispatcher
+        self.reconciler = reconciler
+
+    def run_once(self) -> tuple[int, int]:
+        reconciled = 0
+        dispatched = 0
+        # Reconcile finished jobs first so newly freed GPU slots can dispatch immediately.
+        if self.reconciler is not None:
+            try:
+                reconciled = self.reconciler.reconcile_all()
+            except Exception as exc:
+                logger.warning("Cloud reconciliation tick failed: %s", redact_text_urls(f"{type(exc).__name__}: {exc}"))
+        if self.dispatcher is not None:
+            try:
+                dispatched = self.dispatcher.dispatch_pending()
+            except Exception as exc:
+                logger.warning("Cloud dispatch tick failed: %s", redact_text_urls(f"{type(exc).__name__}: {exc}"))
+        return dispatched, reconciled

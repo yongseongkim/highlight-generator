@@ -33,6 +33,11 @@ ACTIVE_JOB_STATUSES = frozenset({
     JobStatus.PUBLISHING,
 })
 
+RUNNING_JOB_STATUSES = frozenset({
+    JobStatus.RUNNING,
+    JobStatus.PUBLISHING,
+})
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -57,6 +62,7 @@ class JobRecord:
     storage_result_key: str | None = None
     preview_path: str | None = None
     court_json: dict[str, Any] | None = None
+    start_params: dict[str, Any] | None = None
     worker_env: dict[str, str] | None = None
     dispatch_attempts: list[list[str]] = field(default_factory=list)
     manifest_json: dict[str, Any] | None = None
@@ -77,7 +83,7 @@ class JobRecord:
             "sport": self.sport,
             "detail_backend": self.detail_backend,
             "requested_target": self.requested_target,
-            "assigned_target": self.assigned_target,
+            "assigned_target": None if self.assigned_target == "cloud_dispatching" else self.assigned_target,
             "assigned_worker_id": self.assigned_worker_id,
             "status": str(self.status),
             "has_preview": bool(self.preview_path),

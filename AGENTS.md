@@ -23,40 +23,46 @@ Prefer `benchmark/*.md` summaries over generated logs/media, and keep run logs i
 | WEB UI (frontend/ -> frontend/dist/)                            |
 |   App, NewJobWizard, CourtCanvas, CandidatePicker               |
 +-----------------------------------------------------------------+
-                                 | request
+                                 | HTTP (upload, /start, /jobs)
                                  v
 +-----------------------------------------------------------------+
-| CONTROL PLANE (backend/ -- Local or Cloud Instance)             |
-|   main.py, auth.py, preview.py, storage.py                      |
-|   runner.py (WorkerRouter, GcpJobReconciler)                    |
+| WEB API (backend/app/main.py -- Local or Cloud Instance)        |
+|   auth.py, preview.py, storage.py (Local Signed PAR / OCI PAR)  |
+|   POST /start -> saves court & start_params, status=QUEUED only |
 +-----------------------------------------------------------------+
-            | persist                          | dispatch
-            v                                  v
-       PostgreSQL          +--------------------------------------+
- jobs, worker_heartbeats   | TARGETS (worker/dispatch.py)         |
-                           |   LocalWorkerDispatcher              |
-                           |   poll_agent.py (windows)            |
-                           |   GcpBatchDispatcher                 |
-                           |   TencentSpotDispatcher              |
-                           +--------------------------------------+
-                                               | run
-                                               v
-                           +--------------------------------------+
-                           | WORKER (worker/)                     |
-                           |   run_job.py                         |
-                           |   highlight/detect.py                |
-                           |   highlight/plays.py                 |
-                           |   packaging.py                       |
-                           +--------------------------------------+
-                                               | upload
-                                               v
-                            Local Disk / Cloud Object Storage (PAR)
-                                               | read
-                                               v
+                                 | INSERT / UPDATE (no cloud API)
+                                 v
++-----------------------------------------------------------------+
+| POSTGRESQL (jobs queue + worker_heartbeats)                     |
+|   Single Source of Truth -- FOR UPDATE SKIP LOCKED              |
++-----------------+---------------------------------+-------------+
+                  ^                                 ^
+                  | pull (/api/worker/claim)        | poll QUEUED
+                  | mint PAR at claim time          | (every 15s)
+                  |                                 |
++-----------------+-----------------+  +------------+-------------+
+| LOCAL / WINDOWS POLL AGENT        |  | CLOUD DISPATCHER         |
+| (worker/poll_agent.py)            |  | (runner.py, dispatcher)  |
+|  - claims windows / auto jobs     |  |  - ignores windows-only  |
+|  - runs on localhost or HTTPS     |  |  - GCP Spot L4/T4, TC T4 |
+|  - CUDA (RTX) or MPS (Mac)        |  |  - GcpJobReconciler      |
+|  - reports /api/worker/complete   |  |  - stale lease reclaim   |
++-----------------+-----------------+  +------------+-------------+
+                  | run worker/run_job.py           | run container
+                  v                                 v
++-----------------------------------------------------------------+
+| WORKER ENGINE (worker/run_job.py -> worker/highlight/)          |
+|   detect.py (YOLO11-pose, SAM3/YOLOE, TrackNetV3, Audio DSP)    |
+|   plays.py (scoring, VLM rerank, MP4 export) -> result.tar      |
++-----------------------------------------------------------------+
+                                 | PUT result.tar (PAR)
+                                 v
+                Local Disk / Cloud Object Storage (PAR)
+                                 | read
+                                 v
 +-----------------------------------------------------------------+
 | RESULT PUBLISHER (backend/app/publisher.py)                     |
-|   safe_extract_tar, LocalFolderPublisher                        |
-|   GoogleDrivePublisher                                          |
+|   safe_extract_tar, LocalFolderPublisher, GoogleDrivePublisher  |
 +-----------------------------------------------------------------+
                                  | publish
                                  v
