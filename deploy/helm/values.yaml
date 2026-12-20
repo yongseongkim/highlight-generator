@@ -17,7 +17,7 @@ secrets:
   name: highlight-generator-secrets
 
 config:
-  publicBaseUrl: https://highlight.yongseongkimm.com
+  publicBaseUrl: https://highlight-generator.yongseongkimm.com
   authMode: google
   storageMode: local
   publisherMode: gdrive
