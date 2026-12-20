@@ -1,0 +1,6 @@
+apiVersion: v2
+name: highlight-generator
+description: Highlight Generator web UI and FastAPI control plane for Windows PC polling workers
+type: application
+version: "0.1.0"
+appVersion: "0.1.0"

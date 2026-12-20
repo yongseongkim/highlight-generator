@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
@@ -18,6 +19,22 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from worker.run_job import sanitize_video_name  # noqa: E402
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
+
+
+class ChunkOrderError(ValueError):
+    """Raised when a chunked upload arrives with an out-of-order byte offset."""
+
+
+def _parse_content_range(header: str) -> tuple[int, int, int]:
+    match = _CONTENT_RANGE_RE.fullmatch(header.strip())
+    if not match:
+        raise ValueError("Invalid Content-Range header; expected 'bytes <start>-<end>/<total>'")
+    start, end, total = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if total <= 0 or start < 0 or end < start or end >= total:
+        raise ValueError("Out-of-bounds Content-Range values")
+    return start, end, total
 
 
 @dataclass(frozen=True)
@@ -71,11 +88,13 @@ class LocalDiskStorage:
         public_base_url: str,
         transfer_secret: str = "",
         par_ttl_minutes: int = 60,
+        result_chunk_bytes: int = 50 * 1024 * 1024,
     ) -> None:
         self.data_dir = data_dir.resolve()
         self.public_base_url = public_base_url.rstrip("/")
         self.transfer_secret = transfer_secret.strip()
         self.par_ttl_minutes = max(1, int(par_ttl_minutes))
+        self.result_chunk_bytes = max(0, int(result_chunk_bytes))
         self.uploads_dir = self.data_dir / "uploads"
         self.results_dir = self.data_dir / "results"
         self.previews_dir = self.data_dir / "previews"
@@ -155,6 +174,52 @@ class LocalDiskStorage:
             part.unlink(missing_ok=True)
             raise
 
+    async def save_upload_chunk(
+        self,
+        storage_key: str,
+        chunks: AsyncIterator[bytes],
+        *,
+        content_range: str,
+        max_bytes: int,
+    ) -> tuple[int, bool]:
+        start, end, total = _parse_content_range(content_range)
+        if total > max_bytes:
+            raise ValueError(f"Upload exceeded max size ({max_bytes} bytes)")
+        expected_len = end - start + 1
+        dest = self._resolve_key(storage_key)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(dest.suffix + ".part")
+
+        if start == 0:
+            mode = "wb"
+        else:
+            if not part.is_file() or part.stat().st_size < start:
+                raise ChunkOrderError(f"Missing earlier bytes before offset {start}")
+            mode = "r+b"
+
+        written = 0
+        with part.open(mode) as out:
+            if start > 0:
+                out.seek(start)
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if written > expected_len:
+                    raise ValueError(f"Chunk body exceeded Content-Range length ({expected_len} bytes)")
+                out.write(chunk)
+
+        if written != expected_len:
+            raise ValueError(f"Chunk body length ({written}) did not match Content-Range ({expected_len})")
+
+        received_end = end + 1
+        if received_end == total:
+            if part.stat().st_size != total:
+                raise ChunkOrderError("Incomplete partial upload at final chunk")
+            part.replace(dest)
+            return total, True
+        return received_end, False
+
     def prepare_worker_io(
         self,
         *,
@@ -178,7 +243,9 @@ class LocalDiskStorage:
                 read_sig = self.sign_local_par(job_id, "read", exp)
                 input_par_url = f"{self.public_base_url}/api/worker/jobs/{job_id}/input?exp={exp}&sig={read_sig}"
             write_sig = self.sign_local_par(job_id, "write", exp)
-            result_par_url = f"{self.public_base_url}/api/worker/jobs/{job_id}/result?exp={exp}&sig={write_sig}"
+            # Keep `sig` as the final query parameter so URL suffix tampering invalidates the signature.
+            chunk_hint = f"&chunk_bytes={self.result_chunk_bytes}" if self.result_chunk_bytes > 0 else ""
+            result_par_url = f"{self.public_base_url}/api/worker/jobs/{job_id}/result?exp={exp}{chunk_hint}&sig={write_sig}"
             return WorkerIoBinding(
                 input_par_url=input_par_url,
                 result_key=result_key,
@@ -216,6 +283,7 @@ class LocalDiskStorage:
                 continue
             path = self._resolve_key(key)
             path.unlink(missing_ok=True)
+            path.with_suffix(path.suffix + ".part").unlink(missing_ok=True)
             if path.parent != self.uploads_dir and path.parent != self.results_dir:
                 try:
                     path.parent.rmdir()
@@ -341,5 +409,6 @@ def build_storage(settings: Settings) -> StorageAdapter:
             public_base_url=settings.public_base_url,
             transfer_secret=settings.worker_token,
             par_ttl_minutes=settings.oci_par_ttl_minutes,
+            result_chunk_bytes=settings.local_result_chunk_bytes,
         )
     raise ValueError(f"Unsupported STORAGE_MODE: {settings.storage_mode!r}")

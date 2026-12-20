@@ -419,6 +419,59 @@ class WorkerTransferAndPipelineTests(unittest.TestCase):
 
             self.assertEqual(manifest["selected_unit_count"], 1)
 
+    def test_chunked_upload_splits_by_query_hint_and_retries_single_chunk(self) -> None:
+        recorded: list[tuple[dict[str, str], bytes]] = []
+        attempts = {"count": 0}
+
+        class _ChunkedConn:
+            def __init__(self) -> None:
+                self._headers: dict[str, str] = {}
+                self._chunks: list[bytes] = []
+
+            def putrequest(self, method: str, target: str) -> None:
+                if method != "PUT":
+                    raise AssertionError(f"Expected PUT, got {method}")
+
+            def putheader(self, key: str, value: str) -> None:
+                self._headers[key] = value
+
+            def endheaders(self) -> None:
+                return
+
+            def send(self, data: bytes) -> None:
+                self._chunks.append(bytes(data))
+
+            def getresponse(self) -> _FakeHttpResponse:
+                attempts["count"] += 1
+                body = b"".join(self._chunks)
+                # Fail chunk #2 once with 503; upload_file must retry only chunk #2.
+                if attempts["count"] == 2:
+                    return _FakeHttpResponse(b"temporary", status=503)
+                recorded.append((dict(self._headers), body))
+                return _FakeHttpResponse(b"", status=202 if len(recorded) < 3 else 200)
+
+            def close(self) -> None:
+                return
+
+        payload = b"AAAA" + b"BBBB" + b"CC"  # 10 bytes with chunk_bytes=4 -> 4 + 4 + 2
+        url = "https://highlight.example.com/api/worker/jobs/j1/result?exp=9999999999&chunk_bytes=4&sig=SECRET"
+        with (
+            mock.patch("worker.par_io.http.client.HTTPSConnection", side_effect=lambda *a, **kw: _ChunkedConn()),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            src = Path(tmp) / "result.tar"
+            src.write_bytes(payload)
+            written = upload_file(src, url, backoff_s=0.0)
+            self.assertEqual(written, len(payload))
+
+        self.assertEqual(attempts["count"], 4)  # 3 chunks + 1 retry on chunk #2
+        self.assertEqual(
+            [hdrs.get("Content-Range") for hdrs, _ in recorded],
+            ["bytes 0-3/10", "bytes 4-7/10", "bytes 8-9/10"],
+        )
+        self.assertEqual([hdrs.get("Content-Length") for hdrs, _ in recorded], ["4", "4", "2"])
+        self.assertEqual(b"".join(body for _, body in recorded), payload)
+
     def test_local_mode_handles_zero_selected_units_without_reel(self) -> None:
         seen_video_paths: list[Path] = []
 

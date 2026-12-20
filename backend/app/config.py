@@ -47,6 +47,8 @@ class Settings:
     auth_mode: str = "local"  # local | google
     storage_mode: str = "local"  # local | oci
     publisher_mode: str = "local"  # local | gdrive
+    allow_file_upload: bool = True
+    local_result_chunk_bytes: int = 50 * 1024 * 1024  # 50 MiB (stays under 100 MB proxy cap)
     worker_default_target: str = "local"  # local | windows | gcp | tencent | auto
     worker_fallback_order: tuple[str, ...] = ("windows", "gcp", "tencent")
     enabled_targets: tuple[str, ...] = ()
@@ -166,6 +168,10 @@ class Settings:
             auth_mode=e.get("AUTH_MODE", "local").strip().lower(),
             storage_mode=e.get("STORAGE_MODE", "local").strip().lower(),
             publisher_mode=e.get("PUBLISHER_MODE", "local").strip().lower(),
+            allow_file_upload=(
+                e.get("ALLOW_FILE_UPLOAD", "true").strip().lower() not in {"0", "false", "no"}
+            ),
+            local_result_chunk_bytes=max(0, int(e.get("LOCAL_RESULT_CHUNK_BYTES", str(50 * 1024 * 1024)))),
             worker_default_target=e.get("WORKER_DEFAULT_TARGET", "local").strip().lower(),
             worker_fallback_order=fallback,
             enabled_targets=enabled_targets,

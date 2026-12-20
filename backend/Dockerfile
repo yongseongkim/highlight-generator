@@ -11,6 +11,7 @@ WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
+COPY frontend/public ./public
 COPY frontend/src ./src
 RUN npm run build
 
@@ -20,6 +21,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
 FROM ${PYTHON_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/tmp \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
     PATH="/app/backend/.venv/bin:${PATH}" \
@@ -43,11 +45,14 @@ COPY backend/app /app/backend/app
 COPY backend/scripts /app/backend/scripts
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
-RUN useradd --create-home --shell /usr/sbin/nologin appuser \
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/backend/data \
-    && chown -R appuser:appuser /app/backend/data
+    && chown -R 10001:10001 /app/backend/data
 
-USER appuser
+LABEL org.opencontainers.image.source="https://github.com/yongseongkim/highlight-generator"
+
+USER 10001:10001
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

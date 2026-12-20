@@ -59,6 +59,8 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 - 집 Windows PC 또는 로컬 개발 환경의 `worker.poll_agent`는 `Authorization: Bearer <WORKER_TOKEN>`으로 `/api/worker/heartbeat` · `/claim` · `/complete`를 호출합니다.
 - `claim_next_pending_job()`은 단일 PostgreSQL CTE 안에서 `FOR UPDATE SKIP LOCKED`로 미할당 `QUEUED` 작업을 1건 잠그고 `RUNNING`으로 전환하며, 단기 PAR URL은 선점 직후에만 발급하고 DB `worker_env` 컬럼에는 저장하지 않습니다(항상 `NULL` 유지).
 - 로컬 개발(`STORAGE_MODE=local`)에서도 `WORKER_TOKEN`을 설정하면 `LocalDiskStorage`가 단기 HMAC 서명 로컬 전송 URL(`GET /api/worker/jobs/{id}/input`, `PUT /api/worker/jobs/{id}/result`)을 발급해 OCI 없이 `localhost` 폴링 워커를 운영과 동일한 흐름으로 테스트할 수 있습니다.
+  `LOCAL_RESULT_CHUNK_BYTES`(기본 50 MiB)가 양수이면 결과 업로드 URL에 `chunk_bytes` 힌트가 포함되며, 워커(`worker/par_io.py`)가 `Content-Range` 분할 `PUT`으로 전송해 Cloudflare Tunnel 같은 프록시의 100 MB 요청 본문 제한을 우회합니다.
+  파일 업로드를 끄고 YouTube 링크만 받을 때는 `ALLOW_FILE_UPLOAD=false`를 설정합니다.
 - `CloudJobDispatcher`는 매 틱 시작 시 `CLOUD_DISPATCH_LEASE_S`(기본 120초) 이상 멈춘 `cloud_dispatching` 리스를 자동으로 `QUEUED`로 되돌리며, `/api/worker/complete`는 워커 소유권과 중복 완료 멱등성을 검사합니다.
 - 웹 API 서버에서 GCP/Tencent 자격증명을 완전히 떼어내고 싶다면 웹 서버에 `ENABLE_IN_PROCESS_DISPATCHER=false`와 `ENABLED_TARGETS=windows,gcp`를 설정하고, 별도 프로세스나 크론으로 `python -m app.dispatcher`를 실행할 수 있습니다.
 

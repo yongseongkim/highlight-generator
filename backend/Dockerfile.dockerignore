@@ -1,0 +1,30 @@
+# Allowlist build context for backend/Dockerfile so secrets, media, outputs,
+# models, and local venv/node_modules never enter the backend container image.
+*
+
+!backend/
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/.python-version
+!backend/app/
+!backend/app/**
+!backend/scripts/
+!backend/scripts/**
+
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig.json
+!frontend/vite.config.ts
+!frontend/public/
+!frontend/public/**
+!frontend/src/
+!frontend/src/**
+
+!worker/
+!worker/*.py
+
+**/__pycache__/
+**/*.pyc
+**/*.pyo

@@ -1846,6 +1846,146 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 j2 = client.post("/api/jobs", json={"title": "No GCP", "source_type": "upload", "video_name": "b.mp4"}).json()["job"]["id"]
                 self.assertEqual(client.post(f"/api/jobs/{j2}/start", json={"court": VALID_COURT, "target": "gcp"}).status_code, 400)
 
+    def test_youtube_only_windows_polling_with_chunked_result_upload_and_gdrive_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings.from_env({
+                "AUTH_MODE": "google",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "ALLOW_FILE_UPLOAD": "false",
+                "WORKER_DEFAULT_TARGET": "windows",
+                "ENABLED_TARGETS": "windows",
+                "WORKER_FALLBACK_ORDER": "windows",
+                "ENABLE_IN_PROCESS_DISPATCHER": "false",
+                "WORKER_TOKEN": "yt-win-secret",
+                "LOCAL_RESULT_CHUNK_BYTES": "4096",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "PUBLIC_BASE_URL": "https://highlight.example.com",
+                "OWNER_EMAIL": "owner@example.com",
+                "ALLOWED_EMAILS": "owner@example.com,friend@example.com",
+                "SESSION_SECRET": "yt-session-secret",
+            })
+            repo = InMemoryJobRepository()
+            published_calls: list[tuple[str, bytes]] = []
+
+            class _FakePublisher:
+                mode = "gdrive"
+
+                def publish(self, job: JobRecord, tar_path: Path, work_dir: Path):
+                    published_calls.append((job.id, tar_path.read_bytes()))
+                    manifest = safe_extract_tar(tar_path, work_dir / "extracted")
+                    return manifest, {
+                        "mode": "gdrive",
+                        "folder_url": "https://drive.google.com/drive/folders/folder-1",
+                        "reel_url": "https://drive.google.com/file/d/reel-1/view",
+                        "shared_with": [settings.owner_email, job.requester_email],
+                    }
+
+                def build_custom_reel(self, *args, **kwargs):
+                    raise NotImplementedError
+
+            app = create_app(
+                settings=settings,
+                repo=repo,
+                publisher=_FakePublisher(),
+                run_local_in_background=False,
+            )
+            cookie = create_session_token(
+                email="friend@example.com",
+                name="Friend",
+                secret="yt-session-secret",
+                ttl_s=3600,
+            )
+            win_headers = {"Authorization": "Bearer yt-win-secret"}
+
+            with TestClient(app) as client:
+                client.cookies.set("hl_session", cookie)
+                health = client.get("/api/health").json()
+                self.assertIs(health["allow_file_upload"], False)
+                me = client.get("/api/me").json()
+                self.assertIs(me["allow_file_upload"], False)
+                self.assertEqual(me["available_targets"], ["windows"])
+                self.assertEqual(me["default_target"], "windows")
+
+                # Direct file upload creation is rejected when ALLOW_FILE_UPLOAD=false.
+                rejected = client.post(
+                    "/api/jobs",
+                    json={"title": "No Upload", "source_type": "upload", "video_name": "match.mp4"},
+                )
+                self.assertEqual(rejected.status_code, 400)
+
+                # YouTube job works end-to-end without input storage.
+                created = client.post(
+                    "/api/jobs",
+                    json={
+                        "title": "YT Match",
+                        "source_type": "youtube",
+                        "youtube_url": "https://www.youtube.com/watch?v=0dj21Djz180",
+                    },
+                )
+                self.assertEqual(created.status_code, 200)
+                job_id = created.json()["job"]["id"]
+                self.assertEqual(created.json()["job"]["status"], "PREVIEW_READY")
+
+                started = client.post(f"/api/jobs/{job_id}/start", json={"court": VALID_COURT})
+                self.assertEqual(started.status_code, 200)
+                self.assertEqual(started.json()["job"]["status"], "QUEUED")
+                self.assertEqual(started.json()["job"]["requested_target"], "windows")
+
+                # Windows worker claims job and receives chunk_bytes hint in RESULT_PAR_URL (with no INPUT_PAR_URL).
+                claimed = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-rtx"})
+                self.assertEqual(claimed.status_code, 200)
+                env = claimed.json()["env"]
+                self.assertNotIn("INPUT_PAR_URL", env)
+                self.assertEqual(env["YOUTUBE_URL"], "https://www.youtube.com/watch?v=0dj21Djz180")
+                self.assertIn("chunk_bytes=4096", env["RESULT_PAR_URL"])
+                out_path = env["RESULT_PAR_URL"].replace("https://highlight.example.com", "")
+
+                # Tampering with signature at the end of RESULT_PAR_URL is rejected.
+                self.assertEqual(client.put(out_path + "bad", content=b"x").status_code, 403)
+
+                # Out-of-order non-zero initial chunk is rejected with 409.
+                tar_file = _make_sample_result_tar(root / "chunked_result.tar", stem="0dj21Djz180")
+                tar_bytes = tar_file.read_bytes()
+                total = len(tar_bytes)
+                self.assertGreater(total, 4096)
+                oob = client.put(
+                    out_path,
+                    headers={"Content-Range": f"bytes 4096-{min(8191, total - 1)}/{total}"},
+                    content=tar_bytes[4096:8192],
+                )
+                self.assertEqual(oob.status_code, 409)
+
+                # Upload in 4096-byte chunks, retrying chunk #1 idempotently before sending remaining chunks.
+                offset = 0
+                chunk_idx = 0
+                while offset < total:
+                    end = min(offset + 4096, total) - 1
+                    chunk = tar_bytes[offset : end + 1]
+                    hdrs = {"Content-Range": f"bytes {offset}-{end}/{total}"}
+                    resp = client.put(out_path, headers=hdrs, content=chunk)
+                    expected_status = 200 if end + 1 == total else 202
+                    self.assertEqual(resp.status_code, expected_status)
+                    if chunk_idx == 1 and end + 1 < total:
+                        retry_resp = client.put(out_path, headers=hdrs, content=chunk)
+                        self.assertEqual(retry_resp.status_code, 202)
+                    offset = end + 1
+                    chunk_idx += 1
+
+                # Complete publishes exact reconstructed tar and removes temp files from local disk.
+                done = client.post(
+                    "/api/worker/complete",
+                    headers=win_headers,
+                    json={"job_id": job_id, "worker_id": "home-rtx", "status": "succeeded"},
+                )
+                self.assertEqual(done.status_code, 200)
+                self.assertEqual(done.json()["status"], "DONE")
+                self.assertEqual(len(published_calls), 1)
+                self.assertEqual(published_calls[0][1], tar_bytes)
+                self.assertFalse((root / "data" / "results" / job_id / "result.tar").exists())
+                self.assertFalse((root / "data" / "results" / job_id / "result.tar.part").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

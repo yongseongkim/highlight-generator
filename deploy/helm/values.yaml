@@ -1,0 +1,59 @@
+images:
+  backend: yny.ocir.io/axrudau2tcfl/highlight-backend
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nodeSelector: {}
+
+replicas: 1
+terminationGracePeriodSeconds: 60
+
+service:
+  port: 80
+  targetPort: 8000
+
+secrets:
+  name: highlight-generator-secrets
+
+config:
+  publicBaseUrl: https://highlight-generator.yongseongkimm.com
+  authMode: google
+  storageMode: local
+  publisherMode: gdrive
+  allowFileUpload: false
+  # Cloudflare Tunnel 무료 플랜의 100 MB 요청 본문 제한을 넘지 않도록 50 MiB 단위로 분할 업로드한다.
+  localResultChunkBytes: 52428800
+  workerDefaultTarget: windows
+  enabledTargets: windows
+  workerFallbackOrder: windows
+  enableInProcessDispatcher: false
+  # Windows PC 장시간 경기 분석 중 서명된 결과 업로드 URL이 만료되지 않도록 여유 있게 잡는다.
+  ociParTtlMinutes: 240
+  windowsHeartbeatTtlS: 90
+  maxConcurrentJobs: 2
+  maxQueuedJobs: 20
+  maxDailyJobs: 20
+  maxUploadBytes: 4294967296
+  workerEnableAudio: true
+  workerVideoEncoder: libx264
+  workerPoseBatchSize: 0
+  workerPoseTensorrt: false
+
+storage:
+  dataDir: /app/backend/data
+  dataEmptyDirSizeLimit: 8Gi
+  tmpEmptyDirSizeLimit: 4Gi
+  persistence:
+    enabled: false
+    storageClass: local-path
+    size: 10Gi
+    existingClaim: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 192Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
