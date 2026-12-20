@@ -539,7 +539,8 @@ def create_app(
         job_id = uuid.uuid4().hex[:12]
         requested_target = body.target or _effective_default_target()
         if requested_target == "auto" and storage_adapter.mode == "local":
-            requested_target = "local"
+            exposed = _exposed_targets()
+            requested_target = "windows" if ("local" not in exposed and "windows" in exposed) else "local"
 
         youtube_url: str | None = None
         storage_input_key: str | None = None
@@ -656,10 +657,13 @@ def create_app(
         if job_repo.count_started_jobs_since(since_24h) >= cfg.max_daily_jobs:
             raise HTTPException(status_code=429, detail="Daily job limit reached")
 
+        exposed = _exposed_targets()
         chosen_target = body.target or job.requested_target or _effective_default_target()
         if storage_adapter.mode == "local":
             if chosen_target == "auto":
-                if _supports_local_polling() and job_repo.has_online_worker(
+                if "local" not in exposed and "windows" in exposed:
+                    chosen_target = "windows"
+                elif _supports_local_polling() and job_repo.has_online_worker(
                     "windows", ttl_s=cfg.windows_heartbeat_ttl_s
                 ):
                     chosen_target = "windows"
@@ -674,6 +678,11 @@ def create_app(
                 raise HTTPException(
                     status_code=400,
                     detail="Cloud worker targets (gcp/tencent) require STORAGE_MODE=oci",
+                )
+            if chosen_target == "local" and "local" not in exposed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Worker target 'local' is not configured",
                 )
 
         start_params = {
@@ -720,7 +729,6 @@ def create_app(
             assert final is not None
             return {"job": final.to_public_dict()}
 
-        exposed = _exposed_targets()
         if chosen_target != "auto" and chosen_target not in exposed:
             raise HTTPException(status_code=400, detail=f"Worker target {chosen_target!r} is not configured")
         if job_repo.count_queued_jobs() >= cfg.max_queued_jobs:

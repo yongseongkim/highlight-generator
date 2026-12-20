@@ -1915,6 +1915,30 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 )
                 self.assertEqual(rejected.status_code, 400)
 
+                # When ENABLED_TARGETS=windows excludes "local", target="local" is rejected
+                # and target="auto" queues for "windows" even while Windows PC is offline.
+                auto_job = client.post(
+                    "/api/jobs",
+                    json={
+                        "title": "Auto Windows Only",
+                        "source_type": "youtube",
+                        "youtube_url": "https://www.youtube.com/watch?v=0dj21Djz180",
+                        "target": "auto",
+                    },
+                )
+                self.assertEqual(auto_job.status_code, 200)
+                auto_id = auto_job.json()["job"]["id"]
+                self.assertEqual(auto_job.json()["job"]["requested_target"], "windows")
+                self.assertEqual(
+                    client.post(f"/api/jobs/{auto_id}/start", json={"court": VALID_COURT, "target": "local"}).status_code,
+                    400,
+                )
+                auto_started = client.post(f"/api/jobs/{auto_id}/start", json={"court": VALID_COURT, "target": "auto"})
+                self.assertEqual(auto_started.status_code, 200)
+                self.assertEqual(auto_started.json()["job"]["status"], "QUEUED")
+                self.assertEqual(auto_started.json()["job"]["requested_target"], "windows")
+                repo.update_job(auto_id, status=JobStatus.DONE)
+
                 # YouTube job works end-to-end without input storage.
                 created = client.post(
                     "/api/jobs",
@@ -1957,21 +1981,43 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 )
                 self.assertEqual(oob.status_code, 409)
 
-                # Upload in 4096-byte chunks, retrying chunk #1 idempotently before sending remaining chunks.
+                # Upload in 4096-byte chunks, verifying truncated-chunk rollback, mid-chunk retry,
+                # and idempotent final-chunk retry (for lost 200 response over Wi-Fi).
                 offset = 0
                 chunk_idx = 0
+                final_hdrs: dict[str, str] = {}
+                final_chunk = b""
                 while offset < total:
                     end = min(offset + 4096, total) - 1
                     chunk = tar_bytes[offset : end + 1]
                     hdrs = {"Content-Range": f"bytes {offset}-{end}/{total}"}
+                    if chunk_idx == 1 and end + 1 < total:
+                        # A truncated chunk must fail with 400 and roll back .part so skipping ahead fails with 409.
+                        short_resp = client.put(out_path, headers=hdrs, content=chunk[:100])
+                        self.assertEqual(short_resp.status_code, 400)
+                        skip_end = min(offset + 50 + 4096, total) - 1
+                        skip_resp = client.put(
+                            out_path,
+                            headers={"Content-Range": f"bytes {offset + 50}-{skip_end}/{total}"},
+                            content=tar_bytes[offset + 50 : skip_end + 1],
+                        )
+                        self.assertEqual(skip_resp.status_code, 409)
                     resp = client.put(out_path, headers=hdrs, content=chunk)
                     expected_status = 200 if end + 1 == total else 202
                     self.assertEqual(resp.status_code, expected_status)
                     if chunk_idx == 1 and end + 1 < total:
                         retry_resp = client.put(out_path, headers=hdrs, content=chunk)
                         self.assertEqual(retry_resp.status_code, 202)
+                    if end + 1 == total:
+                        final_hdrs = hdrs
+                        final_chunk = chunk
                     offset = end + 1
                     chunk_idx += 1
+
+                # Retrying the identical final chunk after completion succeeds idempotently; mismatched bytes fail 409.
+                self.assertEqual(client.put(out_path, headers=final_hdrs, content=final_chunk).status_code, 200)
+                tampered_final = bytes([final_chunk[0] ^ 0xFF]) + final_chunk[1:]
+                self.assertEqual(client.put(out_path, headers=final_hdrs, content=tampered_final).status_code, 409)
 
                 # Complete publishes exact reconstructed tar and removes temp files from local disk.
                 done = client.post(

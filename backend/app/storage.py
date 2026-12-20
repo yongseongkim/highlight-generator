@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import re
 import shutil
@@ -190,27 +191,55 @@ class LocalDiskStorage:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_suffix(dest.suffix + ".part")
 
+        if start > 0 and not part.is_file():
+            # Allow idempotent retry of the final chunk when the original 200 response was lost in transit.
+            if end + 1 == total and dest.is_file() and dest.stat().st_size == total:
+                incoming = bytearray()
+                async for chunk in chunks:
+                    if not chunk:
+                        continue
+                    incoming.extend(chunk)
+                    if len(incoming) > expected_len:
+                        raise ValueError(f"Chunk body exceeded Content-Range length ({expected_len} bytes)")
+                if len(incoming) != expected_len:
+                    raise ValueError(f"Chunk body length ({len(incoming)}) did not match Content-Range ({expected_len})")
+                with dest.open("rb") as existing:
+                    existing.seek(start)
+                    if existing.read(expected_len) == bytes(incoming):
+                        return total, True
+                raise ChunkOrderError("Upload already completed with different content")
+            raise ChunkOrderError(f"Missing earlier bytes before offset {start}")
+
+        prior_size = 0
         if start == 0:
             mode = "wb"
         else:
-            if not part.is_file() or part.stat().st_size < start:
+            prior_size = part.stat().st_size
+            if prior_size < start:
                 raise ChunkOrderError(f"Missing earlier bytes before offset {start}")
             mode = "r+b"
 
         written = 0
-        with part.open(mode) as out:
-            if start > 0:
-                out.seek(start)
-            async for chunk in chunks:
-                if not chunk:
-                    continue
-                written += len(chunk)
-                if written > expected_len:
-                    raise ValueError(f"Chunk body exceeded Content-Range length ({expected_len} bytes)")
-                out.write(chunk)
+        try:
+            with part.open(mode) as out:
+                if start > 0:
+                    out.seek(start)
+                async for chunk in chunks:
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > expected_len:
+                        raise ValueError(f"Chunk body exceeded Content-Range length ({expected_len} bytes)")
+                    out.write(chunk)
 
-        if written != expected_len:
-            raise ValueError(f"Chunk body length ({written}) did not match Content-Range ({expected_len})")
+            if written != expected_len:
+                raise ValueError(f"Chunk body length ({written}) did not match Content-Range ({expected_len})")
+        except Exception:
+            if start == 0:
+                part.unlink(missing_ok=True)
+            elif part.is_file():
+                os.truncate(part, prior_size)
+            raise
 
         received_end = end + 1
         if received_end == total:
