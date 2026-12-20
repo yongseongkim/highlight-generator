@@ -1,0 +1,175 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: highlight-generator
+  labels: {{- include "highlight-generator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: {{ if .Values.storage.persistence.enabled }}Recreate{{ else }}RollingUpdate{{ end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: backend
+  template:
+    metadata:
+      labels: {{- include "highlight-generator.labels" . | nindent 8 }}
+        app.kubernetes.io/component: backend
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext: {{- include "highlight-generator.podSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: backend
+          image: "{{ .Values.images.backend }}:{{ .Values.images.tag }}"
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+          env:
+            - name: PUBLIC_BASE_URL
+              value: {{ .Values.config.publicBaseUrl | quote }}
+            - name: AUTH_MODE
+              value: {{ .Values.config.authMode | quote }}
+            - name: STORAGE_MODE
+              value: {{ .Values.config.storageMode | quote }}
+            - name: PUBLISHER_MODE
+              value: {{ .Values.config.publisherMode | quote }}
+            - name: ALLOW_FILE_UPLOAD
+              value: {{ ternary "true" "false" .Values.config.allowFileUpload | quote }}
+            - name: LOCAL_RESULT_CHUNK_BYTES
+              value: {{ .Values.config.localResultChunkBytes | int64 | quote }}
+            - name: LOCAL_DATA_DIR
+              value: {{ .Values.storage.dataDir | quote }}
+            - name: WORKER_DEFAULT_TARGET
+              value: {{ .Values.config.workerDefaultTarget | quote }}
+            - name: ENABLED_TARGETS
+              value: {{ .Values.config.enabledTargets | quote }}
+            - name: WORKER_FALLBACK_ORDER
+              value: {{ .Values.config.workerFallbackOrder | quote }}
+            - name: ENABLE_IN_PROCESS_DISPATCHER
+              value: {{ ternary "true" "false" .Values.config.enableInProcessDispatcher | quote }}
+            - name: OCI_PAR_TTL_MINUTES
+              value: {{ .Values.config.ociParTtlMinutes | int64 | quote }}
+            - name: WINDOWS_HEARTBEAT_TTL_S
+              value: {{ .Values.config.windowsHeartbeatTtlS | int64 | quote }}
+            - name: MAX_CONCURRENT_JOBS
+              value: {{ .Values.config.maxConcurrentJobs | int64 | quote }}
+            - name: MAX_QUEUED_JOBS
+              value: {{ .Values.config.maxQueuedJobs | int64 | quote }}
+            - name: MAX_DAILY_JOBS
+              value: {{ .Values.config.maxDailyJobs | int64 | quote }}
+            - name: MAX_UPLOAD_BYTES
+              value: {{ .Values.config.maxUploadBytes | int64 | quote }}
+            - name: ENABLE_AUDIO
+              value: {{ ternary "true" "false" .Values.config.workerEnableAudio | quote }}
+            - name: VIDEO_ENCODER
+              value: {{ .Values.config.workerVideoEncoder | quote }}
+            - name: POSE_BATCH_SIZE
+              value: {{ .Values.config.workerPoseBatchSize | int64 | quote }}
+            - name: POSE_TENSORRT
+              value: {{ ternary "true" "false" .Values.config.workerPoseTensorrt | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: DATABASE_URL
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: SESSION_SECRET
+            - name: WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: WORKER_TOKEN
+            - name: OWNER_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: OWNER_EMAIL
+            - name: ALLOWED_EMAILS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: ALLOWED_EMAILS
+            {{- if eq .Values.config.authMode "google" }}
+            - name: GOOGLE_OAUTH_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GOOGLE_OAUTH_CLIENT_ID
+            - name: GOOGLE_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GOOGLE_OAUTH_CLIENT_SECRET
+            {{- end }}
+            {{- if eq .Values.config.publisherMode "gdrive" }}
+            - name: GDRIVE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GDRIVE_CLIENT_ID
+            - name: GDRIVE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GDRIVE_CLIENT_SECRET
+            - name: GDRIVE_REFRESH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GDRIVE_REFRESH_TOKEN
+            - name: GDRIVE_ROOT_FOLDER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: GDRIVE_ROOT_FOLDER_ID
+                  optional: true
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext: {{- include "highlight-generator.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.storage.dataDir }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          {{- if .Values.storage.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.persistence.existingClaim | default "highlight-generator-data" }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.storage.dataEmptyDirSizeLimit }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.storage.tmpEmptyDirSizeLimit }}
