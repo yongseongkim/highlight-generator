@@ -41,7 +41,7 @@ from app.runner import (
     build_worker_router,
     finalize_job_result as _finalize_job_result,
 )
-from app.storage import LocalDiskStorage, StorageAdapter, build_storage
+from app.storage import ChunkOrderError, LocalDiskStorage, StorageAdapter, build_storage
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -296,6 +296,7 @@ def create_app(
             "auth_mode": cfg.auth_mode,
             "storage_mode": storage_adapter.mode,
             "publisher_mode": result_publisher.mode,
+            "allow_file_upload": cfg.allow_file_upload,
             "default_target": _effective_default_target(),
         }
 
@@ -308,6 +309,7 @@ def create_app(
             "auth_mode": cfg.auth_mode,
             "storage_mode": storage_adapter.mode,
             "publisher_mode": result_publisher.mode,
+            "allow_file_upload": cfg.allow_file_upload,
             "default_target": _effective_default_target(),
             "available_targets": _exposed_targets(),
         }
@@ -459,7 +461,7 @@ def create_app(
         return FileResponse(input_path, media_type="application/octet-stream", filename=job.video_name)
 
     @app.put("/api/worker/jobs/{job_id}/result")
-    async def worker_upload_local_result(job_id: str, exp: int, sig: str, request: Request) -> dict[str, Any]:
+    async def worker_upload_local_result(job_id: str, exp: int, sig: str, request: Request) -> Response:
         if not isinstance(storage_adapter, LocalDiskStorage) or not storage_adapter.verify_local_par(
             job_id, "write", exp, sig
         ):
@@ -468,6 +470,22 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         result_key = job.storage_result_key or f"results/{job_id}/result.tar"
+        content_range = request.headers.get("content-range")
+        if content_range:
+            try:
+                received, complete = await storage_adapter.save_upload_chunk(
+                    result_key,
+                    request.stream(),
+                    content_range=content_range,
+                    max_bytes=cfg.max_upload_bytes,
+                )
+            except ChunkOrderError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if complete:
+                return JSONResponse({"ok": True, "complete": True, "bytes_written": received}, status_code=200)
+            return JSONResponse({"ok": True, "complete": False, "bytes_received": received}, status_code=202)
         try:
             written = await storage_adapter.save_upload_stream(
                 result_key,
@@ -476,7 +494,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        return {"ok": True, "bytes_written": written}
+        return JSONResponse({"ok": True, "complete": True, "bytes_written": written}, status_code=200)
 
     @app.post("/api/worker/complete")
     def worker_complete(
@@ -538,6 +556,11 @@ def create_app(
             video_name = sanitize_video_name(f"{vid}.mp4" if vid else body.video_name)
             initial_status = JobStatus.PREVIEW_READY
         else:
+            if not cfg.allow_file_upload:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Direct file upload is disabled on this server; provide a YouTube URL",
+                )
             video_name = sanitize_video_name(body.video_name)
             upload_target = storage_adapter.prepare_upload(job_id, video_name)
             storage_input_key = upload_target.storage_key
@@ -568,6 +591,8 @@ def create_app(
         request: Request,
         user: UserSession = Depends(current_user),
     ) -> dict[str, Any]:
+        if not cfg.allow_file_upload:
+            raise HTTPException(status_code=400, detail="Direct file upload is disabled on this server")
         if not isinstance(storage_adapter, LocalDiskStorage):
             raise HTTPException(status_code=400, detail="Direct local upload is only enabled in STORAGE_MODE=local")
         job = _check_job_access(job_repo.get_job(job_id), user)
@@ -586,6 +611,8 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/uploaded")
     def mark_uploaded_and_preview(job_id: str, user: UserSession = Depends(current_user)) -> dict[str, Any]:
+        if not cfg.allow_file_upload:
+            raise HTTPException(status_code=400, detail="Direct file upload is disabled on this server")
         job = _check_job_access(job_repo.get_job(job_id), user)
         if not job.storage_input_key:
             raise HTTPException(status_code=400, detail="Job has no uploaded video object")

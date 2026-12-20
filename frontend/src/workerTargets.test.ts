@@ -13,6 +13,13 @@ describe("workerTargets", () => {
     expect(resolveSelectedTarget("local", opts)).toBe("local");
   });
 
+  it("omits auto when only windows worker is configured without cloud targets", () => {
+    const opts = resolveTargetOptions(["windows"]);
+    expect(opts).toEqual(["windows"]);
+    expect(resolveSelectedTarget("auto", opts)).toBe("windows");
+    expect(resolveSelectedTarget("windows", opts)).toBe("windows");
+  });
+
   it("includes auto ahead of remote targets when cloud or Windows workers are configured", () => {
     const opts = resolveTargetOptions(["gcp", "local", "windows"]);
     expect(opts).toEqual(["auto", "windows", "gcp", "local"]);

@@ -20,7 +20,7 @@ Standalone `uv` FastAPI + PostgreSQL (`psycopg` v3) service with zero PyTorch/CU
 | `app/db/schema.sql`, `app/db/postgres.py`, `app/db/repository.py` | PostgreSQL DDL (`start_params`, `jobs`, `worker_heartbeats`), `SKIP LOCKED` atomic claim (`claim_next_pending_job`), in-memory test repo |
 | `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + allowlist), HMAC cookies, Bearer worker auth |
 | `app/preview.py` | `ffmpeg` single-frame preview extraction, lossless custom reel concatenation, and `court.json` pre-validation |
-| `app/storage.py` | `LocalDiskStorage` (local disk `PUT` + short-lived HMAC-signed local PAR URLs for polling dev workers), `OciParStorage`, and `build_storage()` |
+| `app/storage.py` | `LocalDiskStorage` (local disk `PUT` + short-lived HMAC-signed local PAR with optional `Content-Range` chunked `result.tar` upload for polling workers), `OciParStorage`, and `build_storage()` |
 | `app/publisher.py`, `scripts/auth_gdrive.py` | Safe tar extraction, `LocalFolderPublisher`, owner OAuth `drive.file` `GoogleDrivePublisher`, and `build_publisher()` |
 | `app/runner.py`, `app/dispatcher.py`, `app/main.py` | Shared `build_worker_job_spec`/`finalize_job_result`, `CloudJobDispatcher` (with stale lease reclaim) + `GcpJobReconciler` + `CloudControlLoop`, FastAPI-free standalone `python -m app.dispatcher` CLI, FastAPI app (`POST /api/jobs/{id}/start` DB-only queue, `/api/worker/claim` lazy PAR minting, signed local worker transfer routes, idempotent `/api/worker/complete`, `POST /api/jobs/{id}/reel`) + `frontend/dist` static & allowlisted root icon/manifest serving |
 | `docker-compose.yml`, `Dockerfile`, `.sops.yaml.example` | Local Postgres 16, single-container OCI build bundling `frontend/dist`, `sops` template |

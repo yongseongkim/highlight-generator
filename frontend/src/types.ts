@@ -25,6 +25,7 @@ export interface MeResponse {
   auth_mode: "local" | "google" | string;
   storage_mode: "local" | "oci" | string;
   publisher_mode: "local" | "gdrive" | string;
+  allow_file_upload?: boolean;
   default_target: WorkerTargetOption;
   available_targets: string[];
 }

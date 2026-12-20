@@ -45,7 +45,11 @@ export function NewJobWizard({
   onClearResume,
   onJobUpdated,
 }: NewJobWizardProps) {
-  const [sourceType, setSourceType] = useState<"upload" | "youtube">("upload");
+  const allowFileUpload = me.allow_file_upload ?? true;
+  const [sourceType, setSourceType] = useState<"upload" | "youtube">(
+    allowFileUpload ? "upload" : "youtube",
+  );
+  const effectiveSourceType: "upload" | "youtube" = allowFileUpload ? sourceType : "youtube";
   const [title, setTitle] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [youtubeUrl, setYoutubeUrl] = useState("");
@@ -86,18 +90,18 @@ export function NewJobWizard({
     e.preventDefault();
     setError(null);
 
-    if (sourceType === "upload" && !file) {
+    if (effectiveSourceType === "upload" && !file) {
       setError("업로드할 경기 영상 파일을 선택해 주세요.");
       return;
     }
-    if (sourceType === "youtube" && !youtubeUrl.trim()) {
+    if (effectiveSourceType === "youtube" && !youtubeUrl.trim()) {
       setError("YouTube 영상 주소를 입력해 주세요.");
       return;
     }
 
     const effectiveTitle =
       title.trim() ||
-      (sourceType === "upload" && file
+      (effectiveSourceType === "upload" && file
         ? file.name.replace(/\.[^.]+$/, "")
         : "배드민턴 경기");
 
@@ -106,15 +110,15 @@ export function NewJobWizard({
       setUploadPercent(0);
       const created = await createJob({
         title: effectiveTitle,
-        source_type: sourceType,
+        source_type: effectiveSourceType,
         video_name: file?.name ?? "input.mp4",
-        youtube_url: sourceType === "youtube" ? youtubeUrl.trim() : undefined,
+        youtube_url: effectiveSourceType === "youtube" ? youtubeUrl.trim() : undefined,
         detail_backend: detailBackend,
         target: effectiveTarget,
       });
       onJobUpdated(created.job);
 
-      if (sourceType === "upload" && file && created.upload) {
+      if (effectiveSourceType === "upload" && file && created.upload) {
         setBusyPhase("영상을 업로드하는 중...");
         await uploadVideoWithProgress(created.upload.url, file, setUploadPercent);
         setBusyPhase("코트 지정용 미리보기 프레임을 추출하는 중...");
@@ -266,7 +270,9 @@ export function NewJobWizard({
           <p className="muted">
             {activeJob
               ? `${activeJob.title} (${activeJob.video_name})`
-              : "영상을 올리거나 YouTube 링크를 입력한 뒤 내 코트 4꼭짓점을 지정합니다."}
+              : allowFileUpload
+                ? "영상을 올리거나 YouTube 링크를 입력한 뒤 내 코트 4꼭짓점을 지정합니다."
+                : "YouTube 링크를 입력한 뒤 내 코트 4꼭짓점을 지정합니다."}
           </p>
         </div>
         {activeJob && (
@@ -280,22 +286,24 @@ export function NewJobWizard({
 
       {!activeJob ? (
         <form className="job-form" onSubmit={handlePrepareSource}>
-          <div className="segmented">
-            <button
-              type="button"
-              className={sourceType === "upload" ? "active" : ""}
-              onClick={() => setSourceType("upload")}
-            >
-              영상 파일 직접 업로드 (권장)
-            </button>
-            <button
-              type="button"
-              className={sourceType === "youtube" ? "active" : ""}
-              onClick={() => setSourceType("youtube")}
-            >
-              YouTube 링크
-            </button>
-          </div>
+          {allowFileUpload && (
+            <div className="segmented">
+              <button
+                type="button"
+                className={effectiveSourceType === "upload" ? "active" : ""}
+                onClick={() => setSourceType("upload")}
+              >
+                영상 파일 직접 업로드 (권장)
+              </button>
+              <button
+                type="button"
+                className={effectiveSourceType === "youtube" ? "active" : ""}
+                onClick={() => setSourceType("youtube")}
+              >
+                YouTube 링크
+              </button>
+            </div>
+          )}
 
           <div className="form-grid">
             <label className="field">
@@ -329,7 +337,7 @@ export function NewJobWizard({
             </label>
           </div>
 
-          {sourceType === "upload" ? (
+          {effectiveSourceType === "upload" ? (
             <label className="dropzone">
               <input
                 type="file"
@@ -363,7 +371,9 @@ export function NewJobWizard({
                 onChange={(e) => setYoutubeUrl(e.target.value)}
               />
               <small className="muted">
-                집 Windows PC 워커에서는 집 IP로 바로 내려받습니다. 클라우드 Spot에서는 YouTube 봇 차단이 발생할 수 있어 파일 직접 업로드를 권장합니다.
+                {allowFileUpload
+                  ? "집 Windows PC 워커에서는 집 IP로 바로 내려받습니다. 클라우드 Spot에서는 YouTube 봇 차단이 발생할 수 있어 파일 직접 업로드를 권장합니다."
+                  : "집 Windows PC 워커가 집 IP로 직접 내려받아 분석합니다. 미등록(Unlisted) 링크도 사용할 수 있습니다."}
               </small>
             </label>
           )}
@@ -396,9 +406,9 @@ export function NewJobWizard({
             <div className="progress-box">
               <div className="progress-label">
                 <span>{busyPhase}</span>
-                {sourceType === "upload" && uploadPercent > 0 && <span>{uploadPercent}%</span>}
+                {effectiveSourceType === "upload" && uploadPercent > 0 && <span>{uploadPercent}%</span>}
               </div>
-              {sourceType === "upload" && (
+              {effectiveSourceType === "upload" && (
                 <div className="progress-track">
                   <div className="progress-fill" style={{ width: `${uploadPercent}%` }} />
                 </div>
@@ -408,7 +418,7 @@ export function NewJobWizard({
 
           <div className="form-footer">
             <button type="submit" className="btn-primary" disabled={Boolean(busyPhase)}>
-              {sourceType === "upload" ? "업로드 후 코트 지정하기" : "다음 · 코트 지정하기"}
+              {effectiveSourceType === "upload" ? "업로드 후 코트 지정하기" : "다음 · 코트 지정하기"}
             </button>
           </div>
         </form>

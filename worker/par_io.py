@@ -117,26 +117,38 @@ def download_file(
     raise last_error or TransferError(f"Download failed from {safe_url}")
 
 
-def upload_file(
-    src: Path,
-    url: str,
-    *,
-    content_type: str = "application/x-tar",
-    timeout_s: float = 180.0,
-    max_attempts: int = 3,
-    backoff_s: float = 2.0,
-    allow_http: bool = False,
-) -> int:
-    """Stream `src` to a single-object write PAR URL via HTTP PUT with Content-Length."""
-    parsed = validate_par_url(url, allow_http=allow_http)
-    if not src.is_file():
-        raise FileNotFoundError(f"Upload source does not exist: {src}")
-    size = src.stat().st_size
-    safe_url = redact_url(url)
-    target_path = parsed.path or "/"
-    if parsed.query:
-        target_path = f"{target_path}?{parsed.query}"
+def _resolve_chunk_bytes(parsed: urllib.parse.SplitResult, chunk_bytes: int | None) -> int | None:
+    if chunk_bytes is not None:
+        if chunk_bytes <= 0:
+            raise ValueError("chunk_bytes must be positive")
+        return chunk_bytes
+    if not parsed.query:
+        return None
+    raw = urllib.parse.parse_qs(parsed.query).get("chunk_bytes", [""])[0].strip()
+    if not raw:
+        return None
+    try:
+        parsed_size = int(raw)
+    except ValueError:
+        return None
+    return parsed_size if parsed_size > 0 else None
 
+
+def _upload_put_slice(
+    src: Path,
+    parsed: urllib.parse.SplitResult,
+    target_path: str,
+    safe_url: str,
+    *,
+    offset: int,
+    length: int,
+    total_size: int,
+    content_type: str,
+    content_range: str | None,
+    timeout_s: float,
+    max_attempts: int,
+    backoff_s: float,
+) -> None:
     last_error: Exception | None = None
     for attempt in range(max_attempts):
         conn: http.client.HTTPConnection | None = None
@@ -155,22 +167,27 @@ def upload_file(
                     timeout=timeout_s,
                 )
             conn.putrequest("PUT", target_path)
-            conn.putheader("Content-Length", str(size))
+            conn.putheader("Content-Length", str(length))
             conn.putheader("Content-Type", content_type)
+            if content_range is not None:
+                conn.putheader("Content-Range", content_range)
             conn.putheader("User-Agent", "highlight-worker/1")
             conn.endheaders()
 
+            remaining = length
             with src.open("rb") as fh:
-                while True:
-                    chunk = fh.read(CHUNK_BYTES)
+                fh.seek(offset)
+                while remaining > 0:
+                    chunk = fh.read(min(CHUNK_BYTES, remaining))
                     if not chunk:
-                        break
+                        raise TransferError(f"Unexpected EOF while uploading {src.name} (expected {total_size} bytes)")
                     conn.send(chunk)
+                    remaining -= len(chunk)
 
             resp = conn.getresponse()
             resp.read()  # drain response body cleanly before closing
             if 200 <= resp.status < 300:
-                return size
+                return
             last_error = TransferError(f"Upload failed with HTTP {resp.status} to {safe_url}")
             if resp.status not in TRANSIENT_HTTP_CODES or attempt + 1 >= max_attempts:
                 raise last_error
@@ -184,3 +201,68 @@ def upload_file(
         _sleep_backoff(attempt, backoff_s)
 
     raise last_error or TransferError(f"Upload failed to {safe_url}")
+
+
+def upload_file(
+    src: Path,
+    url: str,
+    *,
+    content_type: str = "application/x-tar",
+    timeout_s: float = 180.0,
+    max_attempts: int = 3,
+    backoff_s: float = 2.0,
+    allow_http: bool = False,
+    chunk_bytes: int | None = None,
+) -> int:
+    """Stream `src` to a single-object write PAR URL via HTTP PUT with Content-Length.
+
+    When `chunk_bytes` (argument or URL query hint) is smaller than the file size,
+    uploads sequential `Content-Range` slices so large results stay under proxy body caps.
+    """
+    parsed = validate_par_url(url, allow_http=allow_http)
+    if not src.is_file():
+        raise FileNotFoundError(f"Upload source does not exist: {src}")
+    size = src.stat().st_size
+    safe_url = redact_url(url)
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+
+    effective_chunk_bytes = _resolve_chunk_bytes(parsed, chunk_bytes)
+    if effective_chunk_bytes is not None and size > effective_chunk_bytes:
+        offset = 0
+        while offset < size:
+            length = min(effective_chunk_bytes, size - offset)
+            end = offset + length - 1
+            _upload_put_slice(
+                src,
+                parsed,
+                target_path,
+                safe_url,
+                offset=offset,
+                length=length,
+                total_size=size,
+                content_type=content_type,
+                content_range=f"bytes {offset}-{end}/{size}",
+                timeout_s=timeout_s,
+                max_attempts=max_attempts,
+                backoff_s=backoff_s,
+            )
+            offset += length
+        return size
+
+    _upload_put_slice(
+        src,
+        parsed,
+        target_path,
+        safe_url,
+        offset=0,
+        length=size,
+        total_size=size,
+        content_type=content_type,
+        content_range=None,
+        timeout_s=timeout_s,
+        max_attempts=max_attempts,
+        backoff_s=backoff_s,
+    )
+    return size

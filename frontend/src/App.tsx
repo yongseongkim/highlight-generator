@@ -154,7 +154,11 @@ export default function App() {
             <strong>Highlight Generator</strong>
             <div className="topbar-badges">
               <span className="pill pill-outline">
-                {me.storage_mode === "oci" ? "OCI 클라우드" : "로컬 모드"}
+                {me.storage_mode === "oci"
+                  ? "OCI 클라우드"
+                  : me.allow_file_upload === false
+                    ? "YouTube 입력"
+                    : "로컬 모드"}
               </span>
               <span className="pill pill-outline">
                 {me.publisher_mode === "gdrive" ? "비공개 Google Drive" : "로컬 저장"}
