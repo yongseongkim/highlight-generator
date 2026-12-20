@@ -5,9 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-import shutil
 import sys
-import tempfile
 import threading
 from typing import Annotated, Any
 import uuid
@@ -34,7 +32,15 @@ from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, UserSession, utcnow
 from app.preview import FfmpegUnavailableError, concat_clips_to_reel, extract_preview_frame, validate_court_payload
 from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
-from app.runner import GcpBatchHttpClient, GcpJobReconciler, build_worker_router
+from app.runner import (
+    CloudControlLoop,
+    CloudJobDispatcher,
+    GcpBatchHttpClient,
+    GcpJobReconciler,
+    build_worker_job_spec,
+    build_worker_router,
+    finalize_job_result as _finalize_job_result,
+)
 from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
 
 if str(REPO_ROOT) not in sys.path:
@@ -50,7 +56,7 @@ from worker.contracts import (  # noqa: E402
     WORKER_DETAIL_BACKENDS,
     WORKER_SPORTS,
 )
-from worker.dispatch import GcpBatchDispatcher, TargetUnavailableError, WorkerJobSpec, WorkerRouter  # noqa: E402
+from worker.dispatch import GcpBatchDispatcher, WorkerJobSpec, WorkerRouter  # noqa: E402
 from worker.poll_agent import redact_text_urls  # noqa: E402
 from worker.run_job import sanitize_video_name  # noqa: E402
 from worker.youtube import validate_youtube_url  # noqa: E402
@@ -109,7 +115,7 @@ class WorkerCompleteRequest(BaseModel):
     error: str | None = None
 
 
-def _build_storage(settings: Settings) -> StorageAdapter:
+def build_storage(settings: Settings) -> StorageAdapter:
     if settings.storage_mode == "oci":
         return OciParStorage(settings)
     if settings.storage_mode == "local":
@@ -117,12 +123,16 @@ def _build_storage(settings: Settings) -> StorageAdapter:
     raise ValueError(f"Unsupported STORAGE_MODE: {settings.storage_mode!r}")
 
 
-def _build_publisher(settings: Settings) -> ResultPublisher:
+def build_publisher(settings: Settings) -> ResultPublisher:
     if settings.publisher_mode == "gdrive":
         return GoogleDrivePublisher(settings)
     if settings.publisher_mode == "local":
         return LocalFolderPublisher(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
     raise ValueError(f"Unsupported PUBLISHER_MODE: {settings.publisher_mode!r}")
+
+
+_build_storage = build_storage
+_build_publisher = build_publisher
 
 
 def _check_job_access(job: JobRecord | None, user: UserSession) -> JobRecord:
@@ -169,16 +179,16 @@ def create_app(
     async def lifespan(_app: FastAPI):
         nonlocal watcher_thread
         job_repo.init_schema()
-        reconciler = getattr(_app.state, "gcp_reconciler", None)
-        if enable_cloud_watcher and reconciler is not None:
+        control_loop = getattr(_app.state, "cloud_control_loop", None)
+        if enable_cloud_watcher and cfg.enable_in_process_dispatcher and control_loop is not None:
             def _watch_loop() -> None:
                 while not watcher_stop.wait(cfg.gcp_poll_interval_s):
                     try:
-                        reconciler.reconcile_all()
+                        control_loop.run_once()
                     except Exception:
                         pass
 
-            watcher_thread = threading.Thread(target=_watch_loop, name="gcp-job-watcher", daemon=True)
+            watcher_thread = threading.Thread(target=_watch_loop, name="cloud-control-loop", daemon=True)
             watcher_thread.start()
         try:
             yield
@@ -196,43 +206,25 @@ def create_app(
     app.state.router = worker_router
 
     def finalize_job_result(job_id: str) -> JobRecord:
-        """Unpack result.tar, publish (local or private Google Drive), and delete temp buffer."""
-        job = job_repo.get_job(job_id)
-        if job is None:
-            raise KeyError(f"Job not found: {job_id}")
-        if not job.storage_result_key:
-            return job_repo.update_job(job_id, status=JobStatus.FAILED, error_message="Missing storage_result_key")
-
-        job_repo.update_job(job_id, status=JobStatus.PUBLISHING, worker_env=None)
-        work_dir = Path(tempfile.mkdtemp(prefix=f"hl-publish-{job_id}-"))
-        try:
-            tar_path = storage_adapter.materialize_result_tar(job.storage_result_key, work_dir / "result.tar")
-            manifest, publish_result = result_publisher.publish(job, tar_path, work_dir)
-            updated = job_repo.update_job(
-                job_id,
-                status=JobStatus.DONE,
-                manifest_json=manifest,
-                publish_result=publish_result,
-                error_message=None,
-                worker_env=None,
-            )
-            storage_adapter.cleanup_job_temp(
-                input_key=job.storage_input_key,
-                result_key=job.storage_result_key,
-            )
-            return updated
-        except Exception as exc:
-            safe_err = redact_text_urls(f"{type(exc).__name__}: {exc}")
-            return job_repo.update_job(
-                job_id,
-                status=JobStatus.FAILED,
-                error_message=safe_err,
-                worker_env=None,
-            )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        return _finalize_job_result(
+            job_id,
+            repo=job_repo,
+            storage=storage_adapter,
+            publisher=result_publisher,
+        )
 
     app.state.finalize_job_result = finalize_job_result
+    has_cloud_target = any(t not in {"windows", "local"} for t in worker_router.dispatchers)
+    app.state.cloud_dispatcher = (
+        CloudJobDispatcher(
+            settings=cfg,
+            repo=job_repo,
+            storage=storage_adapter,
+            router=worker_router,
+        )
+        if storage_adapter.mode != "local" and has_cloud_target
+        else None
+    )
     app.state.gcp_reconciler = (
         GcpJobReconciler(
             settings=cfg,
@@ -243,6 +235,14 @@ def create_app(
             finalize_job_result=finalize_job_result,
         )
         if active_gcp_client is not None and "gcp" in worker_router.dispatchers
+        else None
+    )
+    app.state.cloud_control_loop = (
+        CloudControlLoop(
+            dispatcher=app.state.cloud_dispatcher,
+            reconciler=app.state.gcp_reconciler,
+        )
+        if (app.state.cloud_dispatcher is not None or app.state.gcp_reconciler is not None)
         else None
     )
 
@@ -283,7 +283,9 @@ def create_app(
     def _exposed_targets() -> list[str]:
         if storage_adapter.mode == "local":
             return ["local"] if "local" in worker_router.dispatchers else []
-        return sorted(worker_router.dispatchers.keys())
+        if cfg.enabled_targets:
+            return sorted(t for t in cfg.enabled_targets if t in {"windows", "gcp", "tencent"})
+        return sorted(t for t in worker_router.dispatchers.keys() if t != "local")
 
     def _effective_default_target() -> str:
         if storage_adapter.mode == "local" and cfg.worker_default_target == "auto":
@@ -388,6 +390,8 @@ def create_app(
             "default_target": _effective_default_target(),
             "fallback_order": list(cfg.worker_fallback_order),
             "gcp_spot_plan": gcp_spot_plan,
+            "pending_jobs": job_repo.count_queued_jobs(),
+            "max_cloud_concurrent_jobs": cfg.max_cloud_concurrent_jobs,
             "windows_online": any(h.target == "windows" and h.last_seen_at >= cutoff for h in heartbeats),
             "workers": [h.to_public_dict(online=(h.last_seen_at >= cutoff)) for h in heartbeats],
         }
@@ -406,10 +410,48 @@ def create_app(
     @app.post("/api/worker/claim")
     def worker_claim(body: WorkerClaimRequest, _auth: None = Depends(require_worker_auth)) -> Response:
         job_repo.upsert_heartbeat(body.worker_id, target=body.target, device=body.device)
-        claimed = job_repo.claim_next_queued_job(body.target, body.worker_id)
-        if claimed is None:
+        claimed_job = job_repo.claim_next_pending_job(
+            allowed_requested_targets=(body.target, "auto"),
+            assigned_target=body.target,
+            worker_id=body.worker_id,
+            auto_grace_s=0.0,
+            retry_backoff_s=0.0,
+        )
+        if claimed_job is not None:
+            try:
+                spec, result_key = build_worker_job_spec(
+                    claimed_job,
+                    settings=cfg,
+                    storage=storage_adapter,
+                    remote_worker=True,
+                )
+                attempts = [list(a) for a in (claimed_job.dispatch_attempts or [])]
+                attempts.append([body.target, "claimed"])
+                job_repo.update_job(
+                    claimed_job.id,
+                    storage_result_key=result_key,
+                    dispatch_attempts=attempts,
+                    worker_env=None,
+                )
+            except Exception as exc:
+                job_repo.update_job(
+                    claimed_job.id,
+                    status=JobStatus.QUEUED,
+                    assigned_target=None,
+                    assigned_worker_id=None,
+                    worker_env=None,
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail=redact_text_urls(f"Failed to prepare worker I/O ({type(exc).__name__})"),
+                ) from None
+            env = spec.to_worker_env(target=body.target, device=body.device)
+            return JSONResponse({"job_id": claimed_job.id, "env": env})
+
+        legacy_claimed = job_repo.claim_next_queued_job(body.target, body.worker_id)
+        if legacy_claimed is None:
             return Response(status_code=204)
-        job_id, env = claimed
+        job_id, env = legacy_claimed
         return JSONResponse({"job_id": job_id, "env": env})
 
     @app.post("/api/worker/complete")
@@ -552,9 +594,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
 
-        # 2. Enforce concurrency and daily rate limits to prevent runaway cloud costs.
-        if job_repo.count_active_jobs() >= cfg.max_concurrent_jobs:
-            raise HTTPException(status_code=429, detail="Max concurrent jobs limit reached; try again later")
+        # 2. Enforce daily rate limits and target/storage compatibility before queuing.
         since_24h = utcnow() - timedelta(hours=24)
         if job_repo.count_started_jobs_since(since_24h) >= cfg.max_daily_jobs:
             raise HTTPException(status_code=429, detail="Daily job limit reached")
@@ -562,55 +602,38 @@ def create_app(
         chosen_target = body.target or job.requested_target or _effective_default_target()
         if chosen_target == "auto" and storage_adapter.mode == "local":
             chosen_target = "local"
-        remote_worker = chosen_target != "local"
-        try:
-            io_binding = storage_adapter.prepare_worker_io(
-                job_id=job_id,
-                input_key=job.storage_input_key if job.source_type == "upload" else None,
-                video_name=job.video_name,
-                remote_worker=remote_worker,
-            )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if storage_adapter.mode == "local" and chosen_target != "local":
+            raise HTTPException(status_code=400, detail="Remote worker targets require cloud storage mode (STORAGE_MODE=oci)")
 
-        spec = WorkerJobSpec(
-            job_id=job_id,
-            court_config=validated_court,
-            input_par_url=io_binding.input_par_url if job.source_type == "upload" else None,
-            youtube_url=job.source_youtube_url if job.source_type == "youtube" else None,
-            input_file=io_binding.input_file if job.source_type == "upload" else None,
-            result_par_url=io_binding.result_par_url,
-            output_tar=io_binding.output_tar,
-            video_name=job.video_name,
-            sport=job.sport,
-            detail_backend=job.detail_backend,
-            shuttle_model=cfg.worker_shuttle_model or None,
-            enable_audio=cfg.worker_enable_audio,
-            pose_batch_size=cfg.worker_pose_batch_size,
-            pose_tensorrt=cfg.worker_pose_tensorrt,
-            video_encoder=cfg.worker_video_encoder,
-            vlm_api_url=cfg.vlm_api_url or None,
-            vlm_model=cfg.vlm_model or None,
-            vlm_api_key=cfg.vlm_api_key or None,
-            vlm_top_k=cfg.vlm_top_k,
-            max_highlights=body.max_highlights,
-            highlight_budget=body.highlight_budget,
-            max_candidate_clips=body.max_candidate_clips,
-            motion_before=body.motion_before,
-            motion_after=body.motion_after,
-            seed_percentile=body.seed_percentile,
-            allow_http=(cfg.public_base_url.startswith("http://127.0.0.1") or cfg.public_base_url.startswith("http://localhost")),
-        )
-
-        job_repo.update_job(
-            job_id,
-            requested_target=chosen_target,
-            court_json=validated_court,
-            storage_result_key=io_binding.result_key,
-            error_message=None,
-        )
+        start_params = {
+            "max_highlights": body.max_highlights,
+            "highlight_budget": body.highlight_budget,
+            "max_candidate_clips": body.max_candidate_clips,
+            "motion_before": body.motion_before,
+            "motion_after": body.motion_after,
+            "seed_percentile": body.seed_percentile,
+        }
 
         if chosen_target == "local":
+            if job_repo.count_active_jobs() >= cfg.max_concurrent_jobs:
+                raise HTTPException(status_code=429, detail="Max concurrent jobs limit reached; try again later")
+            stored = job_repo.update_job(
+                job_id,
+                requested_target="local",
+                court_json=validated_court,
+                start_params=start_params,
+                error_message=None,
+            )
+            try:
+                spec, result_key = build_worker_job_spec(
+                    stored,
+                    settings=cfg,
+                    storage=storage_adapter,
+                    remote_worker=False,
+                )
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            job_repo.update_job(job_id, storage_result_key=result_key)
             if run_local_in_background:
                 updated = job_repo.update_job(
                     job_id,
@@ -626,21 +649,26 @@ def create_app(
             assert final is not None
             return {"job": final.to_public_dict()}
 
-        try:
-            dispatch_res = worker_router.dispatch(spec, target=chosen_target)
-        except TargetUnavailableError as exc:
-            job_repo.update_job(job_id, status=JobStatus.FAILED, error_message=str(exc))
-            raise HTTPException(status_code=503, detail=str(exc)) from None
-        except KeyError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+        exposed = _exposed_targets()
+        if chosen_target != "auto" and chosen_target not in exposed:
+            raise HTTPException(status_code=400, detail=f"Worker target {chosen_target!r} is not configured")
+        if job_repo.count_queued_jobs() >= cfg.max_queued_jobs:
+            raise HTTPException(status_code=429, detail="Pending job queue is full; try again later")
 
-        next_status = JobStatus.QUEUED if dispatch_res.status == "queued" else JobStatus.RUNNING
+        # Decoupled remote queue: persist metadata + status=QUEUED only.
+        # PAR tokens and cloud submissions happen lazily when Windows claims or CloudJobDispatcher dispatches.
         updated = job_repo.update_job(
             job_id,
-            status=next_status,
-            assigned_target=dispatch_res.target,
-            remote_job_ref=dispatch_res.remote_ref,
-            dispatch_attempts=[[t, r] for t, r in dispatch_res.attempts],
+            requested_target=chosen_target,
+            assigned_target=None,
+            assigned_worker_id=None,
+            remote_job_ref=None,
+            status=JobStatus.QUEUED,
+            court_json=validated_court,
+            start_params=start_params,
+            worker_env=None,
+            dispatch_attempts=[],
+            error_message=None,
         )
         return {"job": updated.to_public_dict()}
 

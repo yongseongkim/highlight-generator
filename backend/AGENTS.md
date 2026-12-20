@@ -17,20 +17,19 @@ Standalone `uv` FastAPI + PostgreSQL (`psycopg` v3) service with zero PyTorch/CU
 | Files under `backend/` | Responsibility |
 | --- | --- |
 | `app/config.py`, `app/models.py` | Env settings, `JobStatus`, `JobRecord`, `WorkerHeartbeatRecord`, `UserSession` |
-| `app/db/schema.sql`, `app/db/postgres.py`, `app/db/repository.py` | PostgreSQL DDL, `SKIP LOCKED` atomic claim + heartbeat store, in-memory test repo |
+| `app/db/schema.sql`, `app/db/postgres.py`, `app/db/repository.py` | PostgreSQL DDL (`start_params`, `jobs`, `worker_heartbeats`), `SKIP LOCKED` atomic claim (`claim_next_pending_job`), in-memory test repo |
 | `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + allowlist), HMAC cookies, Bearer worker auth |
 | `app/preview.py` | `ffmpeg` single-frame preview extraction, lossless custom reel concatenation, and `court.json` pre-validation |
 | `app/storage.py` | `LocalDiskStorage` and `OciParStorage` (short-lived single-object PAR URLs + temp cleanup) |
 | `app/publisher.py`, `scripts/auth_gdrive.py` | Safe tar extraction, `LocalFolderPublisher`, owner OAuth `drive.file` `GoogleDrivePublisher` (with `clips/` subfolder & custom reel upload) |
-| `app/runner.py`, `app/main.py` | `PostgresWindowsDispatcher`, GCP Batch multi-region/L4→T4 Spot REST + `GcpJobReconciler`, Tencent TC3 signer, FastAPI app (`POST /api/jobs/{id}/reel`) + `frontend/dist` static & allowlisted root icon/manifest serving |
+| `app/runner.py`, `app/dispatcher.py`, `app/main.py` | Shared `build_worker_job_spec`/`finalize_job_result`, `CloudJobDispatcher` + `GcpJobReconciler` + `CloudControlLoop`, standalone `python -m app.dispatcher` daemon/cron CLI, FastAPI app (`POST /api/jobs/{id}/start` DB-only queue, `/api/worker/claim` lazy PAR minting, `POST /api/jobs/{id}/reel`) + `frontend/dist` static & allowlisted root icon/manifest serving |
 | `docker-compose.yml`, `Dockerfile`, `.sops.yaml.example` | Local Postgres 16, single-container OCI build bundling `frontend/dist`, `sops` template |
 
 ## Invariants
 
 - **GPU-free boundary & shared contracts**: `backend/app/` GPU-package exclusion and `worker.contracts` parity are enforced by `../tests/test_contracts.py` and `tests/test_backend.py`; keep `backend/pyproject.toml` free of vision/GPU packages.
-- **PostgreSQL queue safety**: `claim_next_queued_job` must use `FOR UPDATE SKIP LOCKED`
-  and clear `worker_env = NULL` in the same transaction so ephemeral PAR tokens are
-  never retained in the database. Never expose `worker_env` in `JobRecord.to_public_dict()`.
+- **PostgreSQL queue safety & decoupled dispatch**: remote `POST /api/jobs/{id}/start` only persists metadata + `start_params` + `status=QUEUED` (`assigned_target=NULL`, `worker_env=NULL`) without minting PARs or calling cloud APIs. Both `claim_next_pending_job` (Windows `/api/worker/claim` and `CloudJobDispatcher`) and legacy `claim_next_queued_job` must use `FOR UPDATE SKIP LOCKED` and keep `worker_env = NULL` so ephemeral PAR tokens are minted lazily at claim/dispatch time and never retained in PostgreSQL. Never expose `worker_env` in `JobRecord.to_public_dict()`.
+- **Zero-cost `windows` queue isolation**: `CloudJobDispatcher` must never claim jobs with `requested_target == "windows"`, and must respect `MAX_CLOUD_CONCURRENT_JOBS` (default `1`) and `AUTO_CLOUD_GRACE_S` when Windows is online.
 - **Auth & private Drive ACLs**: enforce `email_verified == True` + `ALLOWED_EMAILS`
   in `AUTH_MODE=google`, scope job visibility to requester unless `user.is_owner`, and
   guard `/api/worker/*` with constant-time `Bearer WORKER_TOKEN` verification (reject

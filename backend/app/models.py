@@ -33,6 +33,11 @@ ACTIVE_JOB_STATUSES = frozenset({
     JobStatus.PUBLISHING,
 })
 
+RUNNING_JOB_STATUSES = frozenset({
+    JobStatus.RUNNING,
+    JobStatus.PUBLISHING,
+})
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -57,6 +62,7 @@ class JobRecord:
     storage_result_key: str | None = None
     preview_path: str | None = None
     court_json: dict[str, Any] | None = None
+    start_params: dict[str, Any] | None = None
     worker_env: dict[str, str] | None = None
     dispatch_attempts: list[list[str]] = field(default_factory=list)
     manifest_json: dict[str, Any] | None = None

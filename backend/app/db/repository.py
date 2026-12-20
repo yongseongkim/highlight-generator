@@ -5,9 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import threading
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
-from app.models import ACTIVE_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord, utcnow
+from app.models import ACTIVE_JOB_STATUSES, RUNNING_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord, utcnow
 
 
 class JobRepository(Protocol):
@@ -27,6 +27,10 @@ class JobRepository(Protocol):
 
     def count_active_jobs(self) -> int: ...
 
+    def count_running_jobs(self, *, targets: tuple[str, ...] | None = None) -> int: ...
+
+    def count_queued_jobs(self) -> int: ...
+
     def count_jobs_since(self, since: datetime) -> int: ...
 
     def count_started_jobs_since(self, since: datetime) -> int: ...
@@ -34,6 +38,17 @@ class JobRepository(Protocol):
     def enqueue_for_worker(self, job_id: str, target: str, worker_env: dict[str, str]) -> JobRecord: ...
 
     def claim_next_queued_job(self, target: str, worker_id: str) -> tuple[str, dict[str, str]] | None: ...
+
+    def claim_next_pending_job(
+        self,
+        *,
+        allowed_requested_targets: tuple[str, ...],
+        assigned_target: str,
+        worker_id: str | None = None,
+        auto_grace_s: float = 0.0,
+        retry_backoff_s: float = 0.0,
+        now: datetime | None = None,
+    ) -> JobRecord | None: ...
 
     def upsert_heartbeat(
         self,
@@ -54,10 +69,11 @@ class JobRepository(Protocol):
 class InMemoryJobRepository:
     """In-memory JobRepository mirroring PostgreSQL semantics for unit tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Callable[[], datetime] = utcnow) -> None:
         self._jobs: dict[str, JobRecord] = {}
         self._heartbeats: dict[str, WorkerHeartbeatRecord] = {}
         self._lock = threading.Lock()
+        self._clock = clock
 
     def init_schema(self) -> None:
         return
@@ -95,7 +111,7 @@ class InMemoryJobRepository:
                 if key == "status" and not isinstance(value, JobStatus):
                     value = JobStatus(value)
                 setattr(job, key, deepcopy(value))
-            job.updated_at = utcnow()
+            job.updated_at = self._clock()
             return deepcopy(job)
 
     def upsert_custom_reel(self, job_id: str, reel_entry: dict[str, Any], *, max_items: int = 20) -> JobRecord:
@@ -118,6 +134,19 @@ class InMemoryJobRepository:
     def count_active_jobs(self) -> int:
         return sum(1 for j in self._jobs.values() if j.status in ACTIVE_JOB_STATUSES)
 
+    def count_running_jobs(self, *, targets: tuple[str, ...] | None = None) -> int:
+        if targets is None:
+            return sum(1 for j in self._jobs.values() if j.status in RUNNING_JOB_STATUSES)
+        allowed = set(targets)
+        return sum(
+            1
+            for j in self._jobs.values()
+            if j.status in RUNNING_JOB_STATUSES and j.assigned_target in allowed
+        )
+
+    def count_queued_jobs(self) -> int:
+        return sum(1 for j in self._jobs.values() if j.status == JobStatus.QUEUED)
+
     def count_jobs_since(self, since: datetime) -> int:
         return sum(1 for j in self._jobs.values() if j.created_at >= since)
 
@@ -138,23 +167,64 @@ class InMemoryJobRepository:
         )
 
     def claim_next_queued_job(self, target: str, worker_id: str) -> tuple[str, dict[str, str]] | None:
-        candidates = [
-            j
-            for j in self._jobs.values()
-            if j.status == JobStatus.QUEUED and j.assigned_target == target and j.worker_env is not None
-        ]
-        if not candidates:
+        with self._lock:
+            candidates = [
+                j
+                for j in self._jobs.values()
+                if j.status == JobStatus.QUEUED and j.assigned_target == target and j.worker_env is not None
+            ]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda j: j.created_at)
+            chosen = candidates[0]
+            env = deepcopy(chosen.worker_env)
+            assert env is not None
+            # Clear short-lived PAR env vars from storage as soon as claimed.
+            chosen.status = JobStatus.RUNNING
+            chosen.assigned_worker_id = worker_id
+            chosen.worker_env = None
+            chosen.updated_at = self._clock()
+            return chosen.id, env
+
+    def claim_next_pending_job(
+        self,
+        *,
+        allowed_requested_targets: tuple[str, ...],
+        assigned_target: str,
+        worker_id: str | None = None,
+        auto_grace_s: float = 0.0,
+        retry_backoff_s: float = 0.0,
+        now: datetime | None = None,
+    ) -> JobRecord | None:
+        if not allowed_requested_targets:
             return None
-        candidates.sort(key=lambda j: j.created_at)
-        chosen = candidates[0]
-        env = deepcopy(chosen.worker_env)
-        assert env is not None
-        # Clear short-lived PAR env vars from storage as soon as claimed.
-        chosen.status = JobStatus.RUNNING
-        chosen.assigned_worker_id = worker_id
-        chosen.worker_env = None
-        chosen.updated_at = utcnow()
-        return chosen.id, env
+        ts = now or self._clock()
+        auto_cutoff = ts - timedelta(seconds=max(0.0, auto_grace_s))
+        backoff_cutoff = ts - timedelta(seconds=max(0.0, retry_backoff_s))
+        allowed = set(allowed_requested_targets)
+
+        with self._lock:
+            candidates: list[JobRecord] = []
+            for j in self._jobs.values():
+                if j.status != JobStatus.QUEUED or j.assigned_target is not None:
+                    continue
+                if j.requested_target not in allowed:
+                    continue
+                if j.requested_target == "auto" and auto_grace_s > 0.0 and j.updated_at > auto_cutoff:
+                    continue
+                if retry_backoff_s > 0.0 and j.dispatch_attempts and j.updated_at > backoff_cutoff:
+                    continue
+                candidates.append(j)
+            if not candidates:
+                return None
+            candidates.sort(key=lambda j: j.created_at)
+            chosen = candidates[0]
+            chosen.status = JobStatus.RUNNING
+            chosen.assigned_target = assigned_target
+            chosen.assigned_worker_id = worker_id
+            chosen.worker_env = None
+            chosen.updated_at = ts
+            return deepcopy(chosen)
 
     def upsert_heartbeat(
         self,

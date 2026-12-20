@@ -30,3 +30,19 @@ export function resolveSelectedTarget(
 ): WorkerTargetOption {
   return options.includes(selected) ? selected : (options[0] ?? "local");
 }
+
+export function describePendingQueueLabel(
+  requestedTarget: WorkerTargetOption,
+  assignedTarget: string | null,
+): string {
+  if (assignedTarget) {
+    return "워커 대기 중";
+  }
+  if (requestedTarget === "windows") {
+    return "집 PC 대기 중 (무료)";
+  }
+  if (requestedTarget === "gcp" || requestedTarget === "tencent") {
+    return "클라우드 순서 대기 중";
+  }
+  return "대기열 등록됨 (자동 배정)";
+}

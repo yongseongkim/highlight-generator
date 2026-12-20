@@ -28,7 +28,7 @@ Prefer `benchmark/*.md` summaries over generated logs/media, and keep run logs i
 +-----------------------------------------------------------------+
 | CONTROL PLANE (backend/ -- Local or Cloud Instance)             |
 |   main.py, auth.py, preview.py, storage.py                      |
-|   runner.py (WorkerRouter, GcpJobReconciler)                    |
+|   runner.py (CloudJobDispatcher, GcpJobReconciler), dispatcher  |
 +-----------------------------------------------------------------+
             | persist                          | dispatch
             v                                  v

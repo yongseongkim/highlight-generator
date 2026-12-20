@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from app.models import ACTIVE_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord
+from app.models import ACTIVE_JOB_STATUSES, RUNNING_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord
 
 SCHEMA_PATH = Path(__file__).resolve().with_name("schema.sql")
 
@@ -25,6 +25,7 @@ _UPDATABLE_COLUMNS = frozenset({
     "storage_result_key",
     "preview_path",
     "court_json",
+    "start_params",
     "worker_env",
     "dispatch_attempts",
     "manifest_json",
@@ -34,6 +35,7 @@ _UPDATABLE_COLUMNS = frozenset({
 
 _JSONB_COLUMNS = frozenset({
     "court_json",
+    "start_params",
     "worker_env",
     "dispatch_attempts",
     "manifest_json",
@@ -44,7 +46,7 @@ _SELECT_JOB_COLUMNS = (
     "id, requester_email, title, source_type, source_youtube_url, video_name, "
     "sport, detail_backend, requested_target, assigned_target, assigned_worker_id, "
     "remote_job_ref, status, storage_input_key, storage_result_key, preview_path, "
-    "court_json, worker_env, dispatch_attempts, manifest_json, publish_result, "
+    "court_json, start_params, worker_env, dispatch_attempts, manifest_json, publish_result, "
     "error_message, created_at, updated_at"
 )
 
@@ -68,13 +70,14 @@ def _row_to_job(row: tuple[Any, ...]) -> JobRecord:
         storage_result_key=row[14],
         preview_path=row[15],
         court_json=row[16],
-        worker_env=row[17],
-        dispatch_attempts=row[18] or [],
-        manifest_json=row[19],
-        publish_result=row[20],
-        error_message=row[21],
-        created_at=row[22],
-        updated_at=row[23],
+        start_params=row[17],
+        worker_env=row[18],
+        dispatch_attempts=row[19] or [],
+        manifest_json=row[20],
+        publish_result=row[21],
+        error_message=row[22],
+        created_at=row[23],
+        updated_at=row[24],
     )
 
 
@@ -117,13 +120,13 @@ class PostgresJobRepository:
                 id, requester_email, title, source_type, source_youtube_url, video_name,
                 sport, detail_backend, requested_target, assigned_target, assigned_worker_id,
                 remote_job_ref, status, storage_input_key, storage_result_key, preview_path,
-                court_json, worker_env, dispatch_attempts, manifest_json, publish_result,
+                court_json, start_params, worker_env, dispatch_attempts, manifest_json, publish_result,
                 error_message, created_at, updated_at
             ) VALUES (
                 %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
                 %s, %s, %s
             )
             RETURNING {_SELECT_JOB_COLUMNS}
@@ -146,6 +149,7 @@ class PostgresJobRepository:
             job.storage_result_key,
             job.preview_path,
             _wrap_jsonb(job.court_json),
+            _wrap_jsonb(job.start_params),
             _wrap_jsonb(job.worker_env),
             _wrap_jsonb(job.dispatch_attempts),
             _wrap_jsonb(job.manifest_json),
@@ -254,6 +258,28 @@ class PostgresJobRepository:
                 row = cur.fetchone()
         return int(row[0]) if row else 0
 
+    def count_running_jobs(self, *, targets: tuple[str, ...] | None = None) -> int:
+        statuses = [str(s) for s in RUNNING_JOB_STATUSES]
+        if targets is None:
+            sql = "SELECT COUNT(*) FROM jobs WHERE status = ANY(%s)"
+            params: tuple[Any, ...] = (statuses,)
+        else:
+            sql = "SELECT COUNT(*) FROM jobs WHERE status = ANY(%s) AND assigned_target = ANY(%s)"
+            params = (statuses, list(targets))
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+    def count_queued_jobs(self) -> int:
+        sql = "SELECT COUNT(*) FROM jobs WHERE status = %s"
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (str(JobStatus.QUEUED),))
+                row = cur.fetchone()
+        return int(row[0]) if row else 0
+
     def count_jobs_since(self, since: datetime) -> int:
         sql = "SELECT COUNT(*) FROM jobs WHERE created_at >= %s"
         with self._pool.connection() as conn:
@@ -312,6 +338,97 @@ class PostgresJobRepository:
         if row is None:
             return None
         return str(row[0]), dict(row[1])
+
+    def claim_next_pending_job(
+        self,
+        *,
+        allowed_requested_targets: tuple[str, ...],
+        assigned_target: str,
+        worker_id: str | None = None,
+        auto_grace_s: float = 0.0,
+        retry_backoff_s: float = 0.0,
+        now: datetime | None = None,
+    ) -> JobRecord | None:
+        if not allowed_requested_targets:
+            return None
+        use_auto_grace = auto_grace_s > 0.0
+        use_retry_backoff = retry_backoff_s > 0.0
+        returning_cols = ", ".join(f"j.{col.strip()}" for col in _SELECT_JOB_COLUMNS.split(","))
+        if now is None:
+            sql = f"""
+                WITH next_job AS (
+                    SELECT id
+                    FROM jobs
+                    WHERE status = 'QUEUED'
+                      AND assigned_target IS NULL
+                      AND requested_target = ANY(%s)
+                      AND (NOT %s OR requested_target <> 'auto' OR updated_at <= NOW() - make_interval(secs => %s))
+                      AND (NOT %s OR dispatch_attempts = '[]'::jsonb OR updated_at <= NOW() - make_interval(secs => %s))
+                    ORDER BY created_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE jobs j
+                SET status = 'RUNNING',
+                    assigned_target = %s,
+                    assigned_worker_id = %s,
+                    worker_env = NULL,
+                    updated_at = NOW()
+                FROM next_job
+                WHERE j.id = next_job.id
+                RETURNING {returning_cols}
+            """
+            params: tuple[Any, ...] = (
+                list(allowed_requested_targets),
+                use_auto_grace,
+                float(max(0.0, auto_grace_s)),
+                use_retry_backoff,
+                float(max(0.0, retry_backoff_s)),
+                assigned_target,
+                worker_id,
+            )
+        else:
+            auto_cutoff = now - timedelta(seconds=max(0.0, auto_grace_s))
+            backoff_cutoff = now - timedelta(seconds=max(0.0, retry_backoff_s))
+            sql = f"""
+                WITH next_job AS (
+                    SELECT id
+                    FROM jobs
+                    WHERE status = 'QUEUED'
+                      AND assigned_target IS NULL
+                      AND requested_target = ANY(%s)
+                      AND (NOT %s OR requested_target <> 'auto' OR updated_at <= %s)
+                      AND (NOT %s OR dispatch_attempts = '[]'::jsonb OR updated_at <= %s)
+                    ORDER BY created_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE jobs j
+                SET status = 'RUNNING',
+                    assigned_target = %s,
+                    assigned_worker_id = %s,
+                    worker_env = NULL,
+                    updated_at = %s
+                FROM next_job
+                WHERE j.id = next_job.id
+                RETURNING {returning_cols}
+            """
+            params = (
+                list(allowed_requested_targets),
+                use_auto_grace,
+                auto_cutoff,
+                use_retry_backoff,
+                backoff_cutoff,
+                assigned_target,
+                worker_id,
+                now,
+            )
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+            conn.commit()
+        return _row_to_job(row) if row is not None else None
 
     def upsert_heartbeat(
         self,

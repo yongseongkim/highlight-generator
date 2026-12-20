@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     storage_result_key TEXT,
     preview_path TEXT,
     court_json JSONB,
+    start_params JSONB,
     worker_env JSONB,
     dispatch_attempts JSONB NOT NULL DEFAULT '[]'::jsonb,
     manifest_json JSONB,
@@ -29,11 +30,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS start_params JSONB;
+
 CREATE INDEX IF NOT EXISTS idx_jobs_requester_created
     ON jobs (requester_email, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_target_created
     ON jobs (status, assigned_target, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_requested_created
+    ON jobs (status, requested_target, created_at ASC);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at
     ON jobs (created_at DESC);

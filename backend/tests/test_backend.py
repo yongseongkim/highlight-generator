@@ -90,6 +90,7 @@ class _FakeCloudParStorage:
         self.tmp_dir = tmp_dir
         self.cleaned: list[tuple[str | None, str | None]] = []
         self.result_tars: dict[str, Path] = {}
+        self.prepare_io_calls: list[str] = []
 
     def prepare_upload(self, job_id: str, video_name: str) -> UploadTarget:
         key = f"jobs/{job_id}/input/{video_name}"
@@ -99,6 +100,7 @@ class _FakeCloudParStorage:
         )
 
     def prepare_worker_io(self, *, job_id: str, input_key: str | None, video_name: str, remote_worker: bool) -> WorkerIoBinding:
+        self.prepare_io_calls.append(job_id)
         result_key = f"jobs/{job_id}/result.tar"
         return WorkerIoBinding(
             input_par_url=(
@@ -141,6 +143,14 @@ class PostgresRepositorySqlTests(unittest.TestCase):
 
             def fetchone(self):
                 last_sql = executed[-1][0]
+                if "assigned_target IS NULL" in last_sql and "FOR UPDATE SKIP LOCKED" in last_sql:
+                    now = datetime.now(timezone.utc)
+                    return (
+                        "job-100", "owner@example.com", "Pending Match", "youtube",
+                        "https://youtu.be/0dj21Djz180", "0dj21Djz180.mp4", "badminton", "sam3",
+                        "windows", "windows", "win-1", None, "RUNNING", None, None, None,
+                        VALID_COURT, {"max_highlights": 7}, None, [], None, None, None, now, now,
+                    )
                 if "FOR UPDATE SKIP LOCKED" in last_sql:
                     return ("job-99", {"JOB_ID": "job-99", "RESULT_PAR_URL": "https://example.com/p/tok/o/r.tar"})
                 if "ON CONFLICT (worker_id)" in last_sql:
@@ -172,7 +182,24 @@ class PostgresRepositorySqlTests(unittest.TestCase):
         repo = PostgresJobRepository("postgresql://unused", pool=FakePool())
         repo.init_schema()
         self.assertIn("CREATE TABLE IF NOT EXISTS jobs", executed[0][0])
+        self.assertIn("start_params JSONB", executed[0][0])
         self.assertIn("CREATE TABLE IF NOT EXISTS worker_heartbeats", executed[0][0])
+
+        pending = repo.claim_next_pending_job(
+            allowed_requested_targets=("windows", "auto"),
+            assigned_target="windows",
+            worker_id="win-1",
+            auto_grace_s=30.0,
+            retry_backoff_s=60.0,
+        )
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(pending.id, "job-100")
+        self.assertEqual(pending.start_params, {"max_highlights": 7})
+        pending_sql = executed[-1][0]
+        self.assertIn("FOR UPDATE SKIP LOCKED", pending_sql)
+        self.assertIn("assigned_target IS NULL", pending_sql)
+        self.assertIn("worker_env = NULL", pending_sql)
 
         claimed = repo.claim_next_queued_job("windows", "win-1")
         self.assertIsNotNone(claimed)
@@ -689,7 +716,8 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 # Invalid worker token is blocked
                 self.assertEqual(client.post("/api/worker/claim", json={"worker_id": "w"}).status_code, 401)
 
-                # 1) Windows offline -> GCP exhausted -> auto falls back to Tencent Spot!
+                # 1) Windows offline -> /start only queues in DB (no sync PAR or cloud call);
+                #    CloudJobDispatcher tick then tries GCP (exhausted) -> falls back to Tencent Spot!
                 client.cookies.set("hl_session", owner_cookie)
                 j1 = client.post(
                     "/api/jobs",
@@ -697,10 +725,20 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 ).json()["job"]["id"]
                 s1 = client.post(f"/api/jobs/{j1}/start", json={"court": VALID_COURT})
                 self.assertEqual(s1.status_code, 200)
-                self.assertEqual(s1.json()["job"]["assigned_target"], "tencent")
-                self.assertEqual([a[0] for a in s1.json()["job"]["dispatch_attempts"]], ["windows", "gcp", "tencent"])
+                self.assertEqual(s1.json()["job"]["status"], "QUEUED")
+                self.assertIsNone(s1.json()["job"]["assigned_target"])
+                self.assertEqual(cloud_storage.prepare_io_calls, [])
 
-                # 2) Windows PC comes online -> friend submits job -> routed to Windows PC ($0)
+                dispatched = app.state.cloud_dispatcher.dispatch_pending()
+                self.assertEqual(dispatched, 1)
+                self.assertEqual(cloud_storage.prepare_io_calls, [j1])
+                j1_after = client.get(f"/api/jobs/{j1}").json()["job"]
+                self.assertEqual(j1_after["status"], "RUNNING")
+                self.assertEqual(j1_after["assigned_target"], "tencent")
+                self.assertEqual([a[0] for a in j1_after["dispatch_attempts"]], ["windows", "gcp", "tencent"])
+
+                # 2) Windows PC comes online -> friend submits job -> queued without PAR,
+                #    then Windows PC pulls directly via /api/worker/claim ($0)!
                 hb = client.post(
                     "/api/worker/heartbeat",
                     headers=win_headers,
@@ -718,14 +756,17 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 ).json()["job"]["id"]
                 s2 = client.post(f"/api/jobs/{j2}/start", json={"court": VALID_COURT})
                 self.assertEqual(s2.status_code, 200)
-                self.assertEqual(s2.json()["job"]["assigned_target"], "windows")
+                self.assertIsNone(s2.json()["job"]["assigned_target"])
                 self.assertEqual(s2.json()["job"]["status"], "QUEUED")
+                self.assertEqual(cloud_storage.prepare_io_calls, [j1])  # PAR not minted yet!
 
-                # 3) Windows PC claims job atomically; second claim returns 204
+                # 3) Windows PC claims job atomically (minting fresh PAR on claim); second claim returns 204
                 claim1 = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-win"})
                 self.assertEqual(claim1.status_code, 200)
                 self.assertEqual(claim1.json()["job_id"], j2)
                 self.assertEqual(claim1.json()["env"]["YOUTUBE_URL"], "https://youtu.be/lp2hhnV7QXY")
+                self.assertEqual(cloud_storage.prepare_io_calls, [j1, j2])
+                self.assertEqual(repo.get_job(j2).assigned_target, "windows")
                 self.assertIsNone(repo.get_job(j2).worker_env)
 
                 claim2 = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-win"})
@@ -1030,7 +1071,7 @@ class BackendApiEndToEndTests(unittest.TestCase):
                     return ({"mode": "local", "custom_reels": [{"id": "old"}]},)
                 return (
                     "job-pg", "owner@example.com", "Match", "upload", None, "m.mp4", "badminton", "sam3",
-                    "auto", None, None, None, "DONE", None, None, None, None, None, [], None,
+                    "auto", None, None, None, "DONE", None, None, None, None, None, None, [], None,
                     {"mode": "local", "custom_reels": [{"id": "new"}, {"id": "old"}]}, None,
                     datetime.now(timezone.utc), datetime.now(timezone.utc),
                 )
@@ -1465,6 +1506,240 @@ class BackendApiEndToEndTests(unittest.TestCase):
         handled = reconciler.reconcile_all()
         self.assertEqual(handled, 1)
         self.assertIn("j-healthy", finalized)
+
+    def test_decoupled_pending_queue_policies_concurrency_grace_backoff_and_isolation(self) -> None:
+        from datetime import timedelta
+        from app.dispatcher import build_control_loop
+        from app.runner import CloudControlLoop, CloudJobDispatcher, GcpJobReconciler, GcpJobStatus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = [datetime(2026, 12, 20, 4, 0, 0, tzinfo=timezone.utc)]
+            repo = InMemoryJobRepository(clock=lambda: now[0])
+            storage = _FakeCloudParStorage(root / "previews")
+            publisher = LocalFolderPublisher(data_dir=root / "data", public_base_url="http://127.0.0.1:8000")
+
+            # Web API holds ZERO GCP/Tencent credentials when ENABLE_IN_PROCESS_DISPATCHER=false
+            # and exposes targets purely via ENABLED_TARGETS.
+            web_settings = Settings.from_env({
+                "AUTH_MODE": "google",
+                "STORAGE_MODE": "oci",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "auto",
+                "ENABLED_TARGETS": "windows,gcp",
+                "ENABLE_IN_PROCESS_DISPATCHER": "false",
+                "OWNER_EMAIL": "owner@example.com",
+                "ALLOWED_EMAILS": "owner@example.com",
+                "SESSION_SECRET": "decoupled-secret",
+                "WORKER_TOKEN": "win-tok-123",
+                "MAX_CONCURRENT_JOBS": "2",
+                "MAX_CLOUD_CONCURRENT_JOBS": "1",
+                "MAX_QUEUED_JOBS": "10",
+                "MAX_DAILY_JOBS": "20",
+            })
+            web_app = create_app(
+                settings=web_settings,
+                repo=repo,
+                storage=storage,
+                publisher=publisher,
+                enable_cloud_watcher=False,
+                run_local_in_background=False,
+            )
+            self.assertIsNone(web_app.state.cloud_dispatcher)
+
+            # Separate dispatcher process config with GCP Spot credentials & MAX_CLOUD_CONCURRENT_JOBS=1.
+            disp_settings = Settings.from_env({
+                "STORAGE_MODE": "oci",
+                "PUBLISHER_MODE": "local",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "GCP_PROJECT_ID": "proj-spot",
+                "GCP_REGIONS": "asia-northeast3",
+                "GCP_GPU_PROFILES": "g2-standard-4:nvidia-l4",
+                "GCP_BATCH_IMAGE_URI": "icn.ocir.io/ns/highlight/worker:v1",
+                "GCP_WORKER_SA_EMAIL": "worker@proj-spot.iam.gserviceaccount.com",
+                "MAX_CONCURRENT_JOBS": "2",
+                "MAX_CLOUD_CONCURRENT_JOBS": "1",
+                "AUTO_CLOUD_GRACE_S": "30",
+                "CLOUD_RETRY_BACKOFF_S": "60",
+                "WINDOWS_HEARTBEAT_TTL_S": "90",
+            })
+
+            class FakeGcp:
+                def __init__(self) -> None:
+                    self.fail_unavailable = False
+                    self.submitted: list[tuple[str, str, dict]] = []
+                    self.status_by_ref: dict[str, GcpJobStatus] = {}
+
+                def submit_job(self, endpoint_url: str, gcp_job_id: str, payload: dict) -> str:
+                    if self.fail_unavailable:
+                        raise TargetUnavailableError("ZONE_RESOURCE_POOL_EXHAUSTED")
+                    ref = f"{endpoint_url}/{gcp_job_id}"
+                    self.submitted.append((endpoint_url, gcp_job_id, payload))
+                    self.status_by_ref[ref] = GcpJobStatus(state="RUNNING")
+                    return ref
+
+                def get_job_status(self, remote_job_name: str) -> GcpJobStatus:
+                    return self.status_by_ref[remote_job_name]
+
+                def delete_job(self, remote_job_name: str) -> None:
+                    return None
+
+            fake_gcp = FakeGcp()
+            disp_router = build_worker_router(disp_settings, repo, gcp_client=fake_gcp)
+            dispatcher = CloudJobDispatcher(
+                settings=disp_settings,
+                repo=repo,
+                storage=storage,
+                router=disp_router,
+                clock=lambda: now[0],
+            )
+            reconciler = GcpJobReconciler(
+                settings=disp_settings,
+                repo=repo,
+                storage=storage,
+                router=disp_router,
+                gcp_client=fake_gcp,
+                finalize_job_result=lambda jid: repo.update_job(jid, status=JobStatus.DONE),
+                clock=lambda: now[0],
+            )
+            control_loop = CloudControlLoop(dispatcher=dispatcher, reconciler=reconciler)
+
+            # Verify standalone app.dispatcher.build_control_loop wires cleanly too.
+            standalone_loop = build_control_loop(
+                disp_settings,
+                repo=repo,
+                storage=storage,
+                publisher=publisher,
+                gcp_client=fake_gcp,
+            )
+            self.assertIsNotNone(standalone_loop.dispatcher)
+            self.assertIsNotNone(standalone_loop.reconciler)
+
+            owner_cookie = create_session_token(email="owner@example.com", name="Owner", secret="decoupled-secret", ttl_s=3600)
+            win_headers = {"Authorization": "Bearer win-tok-123"}
+
+            with TestClient(web_app) as client:
+                client.cookies.set("hl_session", owner_cookie)
+                me = client.get("/api/me").json()
+                self.assertEqual(me["available_targets"], ["gcp", "windows"])
+
+                # (a) Zero-cost "windows" job queued while Windows PC is OFFLINE:
+                #     Web API accepts it without 503, and CloudJobDispatcher NEVER touches it.
+                w_id = client.post(
+                    "/api/jobs",
+                    json={"title": "Wait For Home PC", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180", "target": "windows"},
+                ).json()["job"]["id"]
+                w_start = client.post(
+                    f"/api/jobs/{w_id}/start",
+                    json={"court": VALID_COURT, "target": "windows", "max_highlights": 7, "motion_before": 15.0},
+                )
+                self.assertEqual(w_start.status_code, 200)
+                self.assertEqual(w_start.json()["job"]["status"], "QUEUED")
+                self.assertIsNone(w_start.json()["job"]["assigned_target"])
+                self.assertEqual(storage.prepare_io_calls, [])
+
+                dispatched, _ = control_loop.run_once()
+                self.assertEqual(dispatched, 0)
+                self.assertEqual(len(fake_gcp.submitted), 0)
+                self.assertEqual(repo.get_job(w_id).status, JobStatus.QUEUED)
+
+                # (b) Queue two "gcp" jobs -> MAX_CLOUD_CONCURRENT_JOBS=1 serializes them safely!
+                g1 = client.post(
+                    "/api/jobs",
+                    json={"title": "Cloud 1", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180", "target": "gcp"},
+                ).json()["job"]["id"]
+                g2 = client.post(
+                    "/api/jobs",
+                    json={"title": "Cloud 2", "source_type": "youtube", "youtube_url": "https://youtu.be/lp2hhnV7QXY", "target": "gcp"},
+                ).json()["job"]["id"]
+                self.assertEqual(client.post(f"/api/jobs/{g1}/start", json={"court": VALID_COURT, "target": "gcp", "max_highlights": 5}).status_code, 200)
+                self.assertEqual(client.post(f"/api/jobs/{g2}/start", json={"court": VALID_COURT, "target": "gcp", "max_highlights": 9}).status_code, 200)
+
+                dispatched, reconciled = control_loop.run_once()
+                self.assertEqual((dispatched, reconciled), (1, 0))
+                self.assertEqual(repo.get_job(g1).status, JobStatus.RUNNING)
+                self.assertEqual(repo.get_job(g2).status, JobStatus.QUEUED)
+                # Saved start_params propagated to GCP Batch container env.
+                g1_env = fake_gcp.submitted[0][2]["taskGroups"][0]["taskSpec"]["runnables"][0]["environment"]["variables"]
+                self.assertEqual(g1_env["MAX_HIGHLIGHTS"], "5")
+
+                # When g1 SUCCEEDS on GCP, a single tick reconciles g1 -> DONE and immediately launches g2!
+                fake_gcp.status_by_ref[repo.get_job(g1).remote_job_ref] = GcpJobStatus(state="SUCCEEDED")
+                dispatched, reconciled = control_loop.run_once()
+                self.assertEqual((dispatched, reconciled), (1, 1))
+                self.assertEqual(repo.get_job(g1).status, JobStatus.DONE)
+                self.assertEqual(repo.get_job(g2).status, JobStatus.RUNNING)
+                fake_gcp.status_by_ref[repo.get_job(g2).remote_job_ref] = GcpJobStatus(state="SUCCEEDED")
+                control_loop.run_once()
+                self.assertEqual(repo.get_job(g2).status, JobStatus.DONE)
+
+                # (c) Windows comes online -> claims its waiting "windows" job with saved start_params!
+                claim_w = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-rtx"})
+                self.assertEqual(claim_w.status_code, 200)
+                self.assertEqual(claim_w.json()["job_id"], w_id)
+                self.assertEqual(claim_w.json()["env"]["MAX_HIGHLIGHTS"], "7")
+                self.assertEqual(claim_w.json()["env"]["MOTION_BEFORE"], "15.0")
+                repo.update_job(w_id, status=JobStatus.DONE)
+
+                # (d) "auto" job while Windows is ONLINE respects AUTO_CLOUD_GRACE_S=30 before cloud pickup.
+                repo.upsert_heartbeat("home-rtx", target="windows", device="cuda:0", now=now[0])
+                a_id = client.post(
+                    "/api/jobs",
+                    json={"title": "Auto Fast", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180", "target": "auto"},
+                ).json()["job"]["id"]
+                self.assertEqual(client.post(f"/api/jobs/{a_id}/start", json={"court": VALID_COURT, "target": "auto"}).status_code, 200)
+
+                # At t+10s (< 30s grace): Cloud Dispatcher waits for Windows PC.
+                now[0] += timedelta(seconds=10)
+                self.assertEqual(dispatcher.dispatch_pending(), 0)
+                self.assertEqual(repo.get_job(a_id).status, JobStatus.QUEUED)
+
+                # At t+35s (> 30s grace), simulate transient Spot stockout: job returns to QUEUED with backoff!
+                now[0] += timedelta(seconds=25)
+                fake_gcp.fail_unavailable = True
+                self.assertEqual(dispatcher.dispatch_pending(), 0)
+                requeued = repo.get_job(a_id)
+                self.assertEqual(requeued.status, JobStatus.QUEUED)
+                self.assertIsNone(requeued.assigned_target)
+                self.assertTrue(any(a[0] == "cloud_dispatcher" for a in requeued.dispatch_attempts))
+
+                # At t+45s (10s after stockout, < 60s backoff): Cloud backs off even if Spot recovers.
+                fake_gcp.fail_unavailable = False
+                now[0] += timedelta(seconds=10)
+                self.assertEqual(dispatcher.dispatch_pending(), 0)
+
+                # Meanwhile Windows PC ignores cloud backoff and can claim the "auto" job immediately!
+                # First test claim rollback safety if PAR creation fails once:
+                orig_prepare = storage.prepare_worker_io
+
+                def broken_prepare(**kwargs):
+                    raise RuntimeError("transient OCI PAR error")
+
+                storage.prepare_worker_io = broken_prepare  # type: ignore[method-assign]
+                failed_claim = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-rtx"})
+                self.assertEqual(failed_claim.status_code, 500)
+                self.assertEqual(repo.get_job(a_id).status, JobStatus.QUEUED)
+                self.assertIsNone(repo.get_job(a_id).assigned_target)
+
+                # Restore PAR storage -> Windows claims successfully!
+                storage.prepare_worker_io = orig_prepare  # type: ignore[method-assign]
+                ok_claim = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "home-rtx"})
+                self.assertEqual(ok_claim.status_code, 200)
+                self.assertEqual(ok_claim.json()["job_id"], a_id)
+
+                # (e) Explicit "gcp" job hitting transient stockout retries cleanly after CLOUD_RETRY_BACKOFF_S=60.
+                g3 = client.post(
+                    "/api/jobs",
+                    json={"title": "Cloud Retry", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180", "target": "gcp"},
+                ).json()["job"]["id"]
+                self.assertEqual(client.post(f"/api/jobs/{g3}/start", json={"court": VALID_COURT, "target": "gcp"}).status_code, 200)
+                fake_gcp.fail_unavailable = True
+                self.assertEqual(dispatcher.dispatch_pending(), 0)
+                self.assertEqual(repo.get_job(g3).status, JobStatus.QUEUED)
+                fake_gcp.fail_unavailable = False
+                now[0] += timedelta(seconds=65)
+                self.assertEqual(dispatcher.dispatch_pending(), 1)
+                self.assertEqual(repo.get_job(g3).status, JobStatus.RUNNING)
 
 
 if __name__ == "__main__":
