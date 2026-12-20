@@ -83,7 +83,7 @@ class JobRecord:
             "sport": self.sport,
             "detail_backend": self.detail_backend,
             "requested_target": self.requested_target,
-            "assigned_target": self.assigned_target,
+            "assigned_target": None if self.assigned_target == "cloud_dispatching" else self.assigned_target,
             "assigned_worker_id": self.assigned_worker_id,
             "status": str(self.status),
             "has_preview": bool(self.preview_path),

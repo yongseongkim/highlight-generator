@@ -14,11 +14,11 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 | `app/db/repository.py` | `JobRepository` 프로토콜 및 단위 테스트용 `InMemoryJobRepository` |
 | `app/auth.py` | Google OAuth (`openid email profile` + `email_verified` + `ALLOWED_EMAILS`), HMAC-SHA256 `HttpOnly` 세션 쿠키, 워커 `Bearer` 토큰 검증 |
 | `app/preview.py` | `ffmpeg` 초반 1프레임 JPEG 추출, GPU 기동 전 `court.json` 볼록성·면적 사전 검증 |
-| `app/storage.py` | `StorageAdapter` 인터페이스: `LocalDiskStorage`(로컬 디스크 `PUT`) · `OciParStorage`(15분/1시간 단일 오브젝트 PAR) |
-| `app/publisher.py` | 경로 탈출 차단 `safe_extract_tar`, `LocalFolderPublisher`, 본인 Google One OAuth(`drive.file`) 기반 `GoogleDrivePublisher` |
-| `app/runner.py` | 공용 `build_worker_job_spec`·`finalize_job_result`, 주기적 `CloudJobDispatcher`, `GcpJobReconciler`, `CloudControlLoop`, GCP Batch REST, Tencent CVM TC3 서명기 |
-| `app/dispatcher.py` | FastAPI와 분리해 단독 데몬/크론(`--once`)으로 돌리는 클라우드 디스패처·감시 CLI (`python -m app.dispatcher`) |
-| `app/main.py` | FastAPI 라우트, 접근 제어, DB 전용 원격 큐 등록(`POST /api/jobs/{id}/start`), 선점 시점 PAR 발급(`/api/worker/claim`), 커스텀 합본 생성(`POST /api/jobs/{id}/reel`), `frontend/dist` 정적 서빙 |
+| `app/storage.py` | `StorageAdapter` 인터페이스 및 `build_storage`: `LocalDiskStorage`(로컬 디스크 `PUT`·단기 HMAC 서명 로컬 PAR) · `OciParStorage`(15분/1시간 단일 오브젝트 PAR) |
+| `app/publisher.py` | 경로 탈출 차단 `safe_extract_tar`, `LocalFolderPublisher`, 본인 Google One OAuth(`drive.file`) 기반 `GoogleDrivePublisher`, `build_publisher` |
+| `app/runner.py` | 공용 `build_worker_job_spec`·`finalize_job_result`, 주기적 `CloudJobDispatcher`(스탈 리스 복구 포함), `GcpJobReconciler`, `CloudControlLoop`, GCP Batch REST, Tencent CVM TC3 서명기 |
+| `app/dispatcher.py` | FastAPI(`app.main`) 의존 없이 단독 데몬/크론(`--once`)으로 돌리는 클라우드 디스패처·감시 CLI (`python -m app.dispatcher`) |
+| `app/main.py` | FastAPI 라우트, 접근 제어, DB 전용 원격 큐 등록(`POST /api/jobs/{id}/start`), 선점 시점 PAR 발급(`/api/worker/claim`), 로컬 서명 전송 라우트, 멱등 `/api/worker/complete`, 커스텀 합본 생성(`POST /api/jobs/{id}/reel`), `frontend/dist` 정적 서빙 |
 | `scripts/auth_gdrive.py` | 최초 1회 본인 Google One 계정의 `drive.file` Refresh Token 발급용 CLI |
 
 ---
@@ -54,10 +54,12 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
   - 경기별 비공개 폴더를 생성해 합본·클립·`review.html`·`*_poses.npz`를 올리면 **본인이 항상 소유자(전체 권한)**를 유지합니다.
   - 요청자가 본인이 아닐 때만 해당 폴더에 `permissions.create(type="user", role="reader", sendNotificationEmail=False)`를 1회 호출해 본인 외에는 요청자 이메일만 볼 수 있게 제한합니다.
 
-### 3. Windows PC 풀 큐와 프로세스 분리 (`FOR UPDATE SKIP LOCKED`)
+### 3. Windows PC 풀 큐와 로컬/운영 동등성 (`FOR UPDATE SKIP LOCKED`)
 
-- 집 Windows PC의 `worker.poll_agent`는 `Authorization: Bearer <WORKER_TOKEN>`으로 `/api/worker/heartbeat` · `/claim` · `/complete`를 호출합니다.
+- 집 Windows PC 또는 로컬 개발 환경의 `worker.poll_agent`는 `Authorization: Bearer <WORKER_TOKEN>`으로 `/api/worker/heartbeat` · `/claim` · `/complete`를 호출합니다.
 - `claim_next_pending_job()`은 단일 PostgreSQL CTE 안에서 `FOR UPDATE SKIP LOCKED`로 미할당 `QUEUED` 작업을 1건 잠그고 `RUNNING`으로 전환하며, 단기 PAR URL은 선점 직후에만 발급하고 DB `worker_env` 컬럼에는 저장하지 않습니다(항상 `NULL` 유지).
+- 로컬 개발(`STORAGE_MODE=local`)에서도 `WORKER_TOKEN`을 설정하면 `LocalDiskStorage`가 단기 HMAC 서명 로컬 전송 URL(`GET /api/worker/jobs/{id}/input`, `PUT /api/worker/jobs/{id}/result`)을 발급해 OCI 없이 `localhost` 폴링 워커를 운영과 동일한 흐름으로 테스트할 수 있습니다.
+- `CloudJobDispatcher`는 매 틱 시작 시 `CLOUD_DISPATCH_LEASE_S`(기본 120초) 이상 멈춘 `cloud_dispatching` 리스를 자동으로 `QUEUED`로 되돌리며, `/api/worker/complete`는 워커 소유권과 중복 완료 멱등성을 검사합니다.
 - 웹 API 서버에서 GCP/Tencent 자격증명을 완전히 떼어내고 싶다면 웹 서버에 `ENABLE_IN_PROCESS_DISPATCHER=false`와 `ENABLED_TARGETS=windows,gcp`를 설정하고, 별도 프로세스나 크론으로 `python -m app.dispatcher`를 실행할 수 있습니다.
 
 ---
@@ -68,7 +70,7 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 | --- | --- | --- |
 | 인증 · 상태 | `GET /api/health`, `GET /api/me`, `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | 세션 확인, Google OAuth 로그인·콜백, 로그아웃 |
 | 작업 관리 | `POST /api/jobs`, `PUT /api/jobs/{id}/upload`, `POST /api/jobs/{id}/uploaded`, `GET /api/jobs/{id}/preview.jpg`, `POST /api/jobs/{id}/start`, `POST /api/jobs/{id}/reel`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/files/{path}` | 업로드·미리보기·코트 제출·커스텀 합본 생성·목록 조회·로컬 결과 다운로드 |
-| 워커 관리 | `GET /api/workers`, `POST /api/worker/heartbeat`, `POST /api/worker/claim`, `POST /api/worker/complete` | 워커 온라인 상태 조회 및 Windows PC 아웃바운드 폴링 |
+| 워커 관리 | `GET /api/workers`, `POST /api/worker/heartbeat`, `POST /api/worker/claim`, `POST /api/worker/complete`, `GET /api/worker/jobs/{id}/input`, `PUT /api/worker/jobs/{id}/result` | 워커 온라인 상태 조회, 아웃바운드 폴링, 로컬 서명 전송(`STORAGE_MODE=local`) |
 | 정적 프론트엔드 | `GET /`, `/assets/*`, `/favicon.svg`, `/favicon.ico`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, `/site.webmanifest` | `frontend/dist/` 빌드 산출물과 허용 목록 루트 아이콘·매니페스트 Same-Origin 서빙 |
 
 ---
@@ -84,6 +86,16 @@ uv sync --directory backend
 npm install --prefix frontend && npm --prefix frontend run build
 cp backend/.env.example backend/.env
 PYTHONPATH=. uv run --directory backend uvicorn app.main:create_app --factory --env-file .env --reload --port 8000
+```
+
+로컬에서 운영과 똑같이 `worker.poll_agent` 폴링 구조로 테스트하려면 `backend/.env`에 `WORKER_TOKEN`과 `WORKER_DEFAULT_TARGET=windows`를 설정한 뒤 별도 터미널에서 워커를 실행합니다.
+
+```sh
+# 로컬 개발: localhost 폴링 (Windows는 --device cuda:0, Mac은 --device mps)
+uv run python -m worker.poll_agent \
+  --backend-url http://127.0.0.1:8000 \
+  --worker-token "<WORKER_TOKEN>" \
+  --device cuda:0
 ```
 
 실행 후 브라우저에서 `http://127.0.0.1:8000`을 열면 Same-Origin 정적 웹 UI로 바로 접속할 수 있습니다.

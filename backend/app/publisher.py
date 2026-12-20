@@ -490,3 +490,12 @@ class GoogleDrivePublisher:
             "order": order,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+
+
+def build_publisher(settings: Settings) -> ResultPublisher:
+    """Instantiate the configured ResultPublisher without coupling callers to FastAPI."""
+    if settings.publisher_mode == "gdrive":
+        return GoogleDrivePublisher(settings)
+    if settings.publisher_mode == "local":
+        return LocalFolderPublisher(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
+    raise ValueError(f"Unsupported PUBLISHER_MODE: {settings.publisher_mode!r}")

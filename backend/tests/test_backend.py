@@ -132,6 +132,8 @@ class PostgresRepositorySqlTests(unittest.TestCase):
         executed: list[tuple[str, tuple | None]] = []
 
         class FakeCursor:
+            rowcount = 1
+
             def __enter__(self):
                 return self
 
@@ -151,8 +153,6 @@ class PostgresRepositorySqlTests(unittest.TestCase):
                         "windows", "windows", "win-1", None, "RUNNING", None, None, None,
                         VALID_COURT, {"max_highlights": 7}, None, [], None, None, None, now, now,
                     )
-                if "FOR UPDATE SKIP LOCKED" in last_sql:
-                    return ("job-99", {"JOB_ID": "job-99", "RESULT_PAR_URL": "https://example.com/p/tok/o/r.tar"})
                 if "ON CONFLICT (worker_id)" in last_sql:
                     return ("win-1", "windows", "cuda:0", "RTX 4060 Ti", "Windows", datetime.now(timezone.utc))
                 if "SELECT 1 FROM worker_heartbeats" in last_sql:
@@ -201,14 +201,11 @@ class PostgresRepositorySqlTests(unittest.TestCase):
         self.assertIn("assigned_target IS NULL", pending_sql)
         self.assertIn("worker_env = NULL", pending_sql)
 
-        claimed = repo.claim_next_queued_job("windows", "win-1")
-        self.assertIsNotNone(claimed)
-        job_id, env = claimed
-        self.assertEqual(job_id, "job-99")
-        self.assertEqual(env["JOB_ID"], "job-99")
-        claim_sql = executed[-1][0]
-        self.assertIn("FOR UPDATE SKIP LOCKED", claim_sql)
-        self.assertIn("worker_env = NULL", claim_sql)
+        reclaimed = repo.reclaim_stale_dispatching_jobs(max_age_s=120.0)
+        self.assertEqual(reclaimed, 1)
+        reclaim_sql = executed[-1][0]
+        self.assertIn("assigned_target = 'cloud_dispatching'", reclaim_sql)
+        self.assertIn("status = 'QUEUED'", reclaim_sql)
 
         hb = repo.upsert_heartbeat("win-1", target="windows", device="cuda:0", gpu_name="RTX 4060 Ti")
         self.assertEqual(hb.worker_id, "win-1")
@@ -684,9 +681,6 @@ class BackendApiEndToEndTests(unittest.TestCase):
             cloud_storage = _FakeCloudParStorage(root / "previews")
             local_pub = LocalFolderPublisher(data_dir=root / "data", public_base_url="http://127.0.0.1:8000")
 
-            from app.runner import PostgresWindowsDispatcher
-
-            win_disp = PostgresWindowsDispatcher(repo, heartbeat_ttl_s=90.0)
             gcp_disp = GcpBatchDispatcher(
                 GcpBatchConfig(project_id="p", image_uri="img", service_account_email="sa@p.iam"),
                 submit_fn=lambda *_args: (_ for _ in ()).throw(TargetUnavailableError("RESOURCE_POOL_EXHAUSTED")),
@@ -695,7 +689,7 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 TencentSpotConfig(image_id="img", container_image="worker:v1", vpc_id="v", subnet_id="s"),
                 submit_fn=lambda region, _payload: f"{region}:ins-spot-7",
             )
-            router = WorkerRouter({"windows": win_disp, "gcp": gcp_disp, "tencent": tc_disp})
+            router = WorkerRouter({"gcp": gcp_disp, "tencent": tc_disp})
 
             app = create_app(
                 settings=settings,
@@ -1740,6 +1734,115 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 now[0] += timedelta(seconds=65)
                 self.assertEqual(dispatcher.dispatch_pending(), 1)
                 self.assertEqual(repo.get_job(g3).status, JobStatus.RUNNING)
+                repo.update_job(g3, status=JobStatus.DONE)
+
+                # (f) Crashed cloud_dispatching lease is hidden from public API and auto-reclaimed after lease TTL.
+                g4 = client.post(
+                    "/api/jobs",
+                    json={"title": "Stale Lease", "source_type": "youtube", "youtube_url": "https://youtu.be/0dj21Djz180", "target": "gcp"},
+                ).json()["job"]["id"]
+                self.assertEqual(client.post(f"/api/jobs/{g4}/start", json={"court": VALID_COURT, "target": "gcp"}).status_code, 200)
+                repo.update_job(
+                    g4,
+                    status=JobStatus.RUNNING,
+                    assigned_target="cloud_dispatching",
+                    assigned_worker_id="cloud-dispatcher",
+                )
+                public_g4 = client.get(f"/api/jobs/{g4}").json()["job"]
+                self.assertIsNone(public_g4["assigned_target"])
+                # Within 120s lease, dispatcher does not double-dispatch.
+                now[0] += timedelta(seconds=60)
+                self.assertEqual(dispatcher.dispatch_pending(), 0)
+                # After 120s lease expires, dispatcher automatically reclaims and submits to GCP.
+                now[0] += timedelta(seconds=70)
+                self.assertEqual(dispatcher.dispatch_pending(), 1)
+                self.assertEqual(repo.get_job(g4).assigned_target, "gcp")
+                self.assertEqual(repo.get_job(g4).status, JobStatus.RUNNING)
+
+    def test_local_mode_signed_par_polling_worker_and_complete_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings.from_env({
+                "AUTH_MODE": "local",
+                "STORAGE_MODE": "local",
+                "PUBLISHER_MODE": "local",
+                "WORKER_DEFAULT_TARGET": "windows",
+                "WORKER_TOKEN": "local-poll-secret",
+                "LOCAL_DATA_DIR": str(root / "data"),
+                "PUBLIC_BASE_URL": "http://127.0.0.1:8000",
+                "OWNER_EMAIL": "owner@example.com",
+            })
+            repo = InMemoryJobRepository()
+            app = create_app(settings=settings, repo=repo, run_local_in_background=False)
+            win_headers = {"Authorization": "Bearer local-poll-secret"}
+
+            with TestClient(app) as client:
+                me = client.get("/api/me").json()
+                self.assertEqual(me["available_targets"], ["local", "windows"])
+                self.assertEqual(me["default_target"], "windows")
+
+                # 1. Create + upload + queue for local polling worker while worker is offline.
+                created = client.post(
+                    "/api/jobs",
+                    json={"title": "Local Poll Match", "source_type": "upload", "video_name": "match.mp4", "target": "windows"},
+                ).json()
+                job_id = created["job"]["id"]
+                self.assertEqual(client.put(f"/api/jobs/{job_id}/upload", content=b"local-mp4-video-bytes").status_code, 200)
+                started = client.post(f"/api/jobs/{job_id}/start", json={"court": VALID_COURT, "target": "windows"})
+                self.assertEqual(started.status_code, 200)
+                self.assertEqual(started.json()["job"]["status"], "QUEUED")
+                self.assertIsNone(started.json()["job"]["assigned_target"])
+
+                # 2. Local polling worker claims job and receives short-lived HMAC-signed local PAR URLs.
+                claimed = client.post("/api/worker/claim", headers=win_headers, json={"worker_id": "win-local", "device": "cuda:0"})
+                self.assertEqual(claimed.status_code, 200)
+                env = claimed.json()["env"]
+                self.assertEqual(env["ALLOW_HTTP"], "true")
+                in_url = env["INPUT_PAR_URL"].replace("http://127.0.0.1:8000", "")
+                out_url = env["RESULT_PAR_URL"].replace("http://127.0.0.1:8000", "")
+
+                # 3. Signed GET/PUT enforce signature and action scoping.
+                self.assertEqual(client.get(in_url + "bad").status_code, 403)
+                # Using read signature on PUT /result must fail with 403.
+                read_query = in_url.split("?", 1)[1]
+                self.assertEqual(client.put(f"/api/worker/jobs/{job_id}/result?{read_query}", content=b"x").status_code, 403)
+
+                dl = client.get(in_url)
+                self.assertEqual(dl.status_code, 200)
+                self.assertEqual(dl.content, b"local-mp4-video-bytes")
+
+                # 4. Upload result.tar via signed local PUT URL.
+                tar_file = _make_sample_result_tar(root / "local_poll_result.tar", stem="match")
+                up_res = client.put(out_url, content=tar_file.read_bytes())
+                self.assertEqual(up_res.status_code, 200)
+
+                # 5. Wrong worker cannot complete another worker's job (409).
+                wrong = client.post(
+                    "/api/worker/complete",
+                    headers=win_headers,
+                    json={"job_id": job_id, "worker_id": "other-pc", "status": "succeeded"},
+                )
+                self.assertEqual(wrong.status_code, 409)
+
+                # 6. Owning worker completes -> published DONE, and duplicate complete is idempotent.
+                done1 = client.post(
+                    "/api/worker/complete",
+                    headers=win_headers,
+                    json={"job_id": job_id, "worker_id": "win-local", "status": "succeeded"},
+                )
+                self.assertEqual(done1.status_code, 200)
+                self.assertEqual(done1.json()["status"], "DONE")
+                done2 = client.post(
+                    "/api/worker/complete",
+                    headers=win_headers,
+                    json={"job_id": job_id, "worker_id": "win-local", "status": "succeeded"},
+                )
+                self.assertEqual(done2.status_code, 200)
+                self.assertEqual(done2.json()["status"], "DONE")
+
+                # 7. Cloud targets (gcp/tencent) are still rejected in STORAGE_MODE=local.
+                j2 = client.post("/api/jobs", json={"title": "No GCP", "source_type": "upload", "video_name": "b.mp4"}).json()["job"]["id"]
+                self.assertEqual(client.post(f"/api/jobs/{j2}/start", json={"court": VALID_COURT, "target": "gcp"}).status_code, 400)
 
 
 if __name__ == "__main__":

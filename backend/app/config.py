@@ -75,6 +75,7 @@ class Settings:
     windows_heartbeat_ttl_s: float = 90.0
     auto_cloud_grace_s: float = 30.0
     cloud_retry_backoff_s: float = 60.0
+    cloud_dispatch_lease_s: float = 120.0
     enable_in_process_dispatcher: bool = True
 
     # Optional worker pipeline acceleration & quality features
@@ -189,6 +190,7 @@ class Settings:
             windows_heartbeat_ttl_s=float(e.get("WINDOWS_HEARTBEAT_TTL_S", "90")),
             auto_cloud_grace_s=max(0.0, float(e.get("AUTO_CLOUD_GRACE_S", "30"))),
             cloud_retry_backoff_s=max(0.0, float(e.get("CLOUD_RETRY_BACKOFF_S", "60"))),
+            cloud_dispatch_lease_s=max(10.0, float(e.get("CLOUD_DISPATCH_LEASE_S", "120"))),
             enable_in_process_dispatcher=(
                 e.get("ENABLE_IN_PROCESS_DISPATCHER", "true").strip().lower() not in {"0", "false", "no"}
             ),

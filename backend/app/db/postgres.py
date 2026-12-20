@@ -299,46 +299,6 @@ class PostgresJobRepository:
                 row = cur.fetchone()
         return int(row[0]) if row else 0
 
-    def enqueue_for_worker(self, job_id: str, target: str, worker_env: dict[str, str]) -> JobRecord:
-        return self.update_job(
-            job_id,
-            assigned_target=target,
-            status=JobStatus.QUEUED,
-            worker_env=worker_env,
-        )
-
-    def claim_next_queued_job(self, target: str, worker_id: str) -> tuple[str, dict[str, str]] | None:
-        # Atomically lock one queued job with SKIP LOCKED, transition it to RUNNING,
-        # clear ephemeral PAR env vars from the row, and return them to the worker.
-        sql = """
-            WITH next_job AS (
-                SELECT id, worker_env
-                FROM jobs
-                WHERE status = 'QUEUED'
-                  AND assigned_target = %s
-                  AND worker_env IS NOT NULL
-                ORDER BY created_at ASC
-                FOR UPDATE SKIP LOCKED
-                LIMIT 1
-            )
-            UPDATE jobs j
-            SET status = 'RUNNING',
-                assigned_worker_id = %s,
-                worker_env = NULL,
-                updated_at = NOW()
-            FROM next_job
-            WHERE j.id = next_job.id
-            RETURNING next_job.id, next_job.worker_env
-        """
-        with self._pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, (target, worker_id))
-                row = cur.fetchone()
-            conn.commit()
-        if row is None:
-            return None
-        return str(row[0]), dict(row[1])
-
     def claim_next_pending_job(
         self,
         *,
@@ -429,6 +389,43 @@ class PostgresJobRepository:
                 row = cur.fetchone()
             conn.commit()
         return _row_to_job(row) if row is not None else None
+
+    def reclaim_stale_dispatching_jobs(self, *, max_age_s: float = 120.0, now: datetime | None = None) -> int:
+        if now is None:
+            sql = """
+                UPDATE jobs
+                SET status = 'QUEUED',
+                    assigned_target = NULL,
+                    assigned_worker_id = NULL,
+                    remote_job_ref = NULL,
+                    worker_env = NULL,
+                    updated_at = NOW()
+                WHERE status = 'RUNNING'
+                  AND assigned_target = 'cloud_dispatching'
+                  AND updated_at <= NOW() - make_interval(secs => %s)
+            """
+            params: tuple[Any, ...] = (float(max(0.0, max_age_s)),)
+        else:
+            cutoff = now - timedelta(seconds=max(0.0, max_age_s))
+            sql = """
+                UPDATE jobs
+                SET status = 'QUEUED',
+                    assigned_target = NULL,
+                    assigned_worker_id = NULL,
+                    remote_job_ref = NULL,
+                    worker_env = NULL,
+                    updated_at = %s
+                WHERE status = 'RUNNING'
+                  AND assigned_target = 'cloud_dispatching'
+                  AND updated_at <= %s
+            """
+            params = (now, cutoff)
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                reclaimed = cur.rowcount or 0
+            conn.commit()
+        return int(reclaimed)
 
     def upsert_heartbeat(
         self,

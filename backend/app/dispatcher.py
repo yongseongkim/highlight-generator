@@ -20,7 +20,7 @@ from typing import Sequence
 from app.config import Settings
 from app.db.postgres import PostgresJobRepository
 from app.db.repository import JobRepository
-from app.main import build_publisher, build_storage
+from app.publisher import build_publisher
 from app.runner import (
     CloudControlLoop,
     CloudJobDispatcher,
@@ -29,6 +29,7 @@ from app.runner import (
     build_worker_router,
     finalize_job_result,
 )
+from app.storage import build_storage
 
 logger = logging.getLogger(__name__)
 

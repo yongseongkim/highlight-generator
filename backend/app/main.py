@@ -31,7 +31,7 @@ from app.db.postgres import PostgresJobRepository
 from app.db.repository import JobRepository
 from app.models import JobRecord, JobStatus, UserSession, utcnow
 from app.preview import FfmpegUnavailableError, concat_clips_to_reel, extract_preview_frame, validate_court_payload
-from app.publisher import GoogleDrivePublisher, LocalFolderPublisher, ResultPublisher
+from app.publisher import LocalFolderPublisher, ResultPublisher, build_publisher
 from app.runner import (
     CloudControlLoop,
     CloudJobDispatcher,
@@ -41,7 +41,7 @@ from app.runner import (
     build_worker_router,
     finalize_job_result as _finalize_job_result,
 )
-from app.storage import LocalDiskStorage, OciParStorage, StorageAdapter
+from app.storage import LocalDiskStorage, StorageAdapter, build_storage
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -115,26 +115,6 @@ class WorkerCompleteRequest(BaseModel):
     error: str | None = None
 
 
-def build_storage(settings: Settings) -> StorageAdapter:
-    if settings.storage_mode == "oci":
-        return OciParStorage(settings)
-    if settings.storage_mode == "local":
-        return LocalDiskStorage(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
-    raise ValueError(f"Unsupported STORAGE_MODE: {settings.storage_mode!r}")
-
-
-def build_publisher(settings: Settings) -> ResultPublisher:
-    if settings.publisher_mode == "gdrive":
-        return GoogleDrivePublisher(settings)
-    if settings.publisher_mode == "local":
-        return LocalFolderPublisher(data_dir=settings.local_data_dir, public_base_url=settings.public_base_url)
-    raise ValueError(f"Unsupported PUBLISHER_MODE: {settings.publisher_mode!r}")
-
-
-_build_storage = build_storage
-_build_publisher = build_publisher
-
-
 def _check_job_access(job: JobRecord | None, user: UserSession) -> JobRecord:
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -159,8 +139,8 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or Settings.from_env()
     job_repo = repo or PostgresJobRepository(cfg.database_url)
-    storage_adapter = storage or _build_storage(cfg)
-    result_publisher = publisher or _build_publisher(cfg)
+    storage_adapter = storage or build_storage(cfg)
+    result_publisher = publisher or build_publisher(cfg)
     active_gcp_client = (
         gcp_client
         if gcp_client is not None
@@ -280,15 +260,30 @@ def create_app(
         except AuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from None
 
+    def _supports_local_polling() -> bool:
+        return isinstance(storage_adapter, LocalDiskStorage) and storage_adapter.supports_signed_local_par
+
     def _exposed_targets() -> list[str]:
         if storage_adapter.mode == "local":
-            return ["local"] if "local" in worker_router.dispatchers else []
+            local_targets: set[str] = set()
+            if "local" in worker_router.dispatchers:
+                local_targets.add("local")
+            if _supports_local_polling():
+                local_targets.add("windows")
+            if cfg.enabled_targets:
+                filtered = local_targets & set(cfg.enabled_targets)
+                if filtered:
+                    local_targets = filtered
+            return sorted(local_targets)
         if cfg.enabled_targets:
             return sorted(t for t in cfg.enabled_targets if t in {"windows", "gcp", "tencent"})
-        return sorted(t for t in worker_router.dispatchers.keys() if t != "local")
+        remote_targets = {t for t in worker_router.dispatchers.keys() if t != "local"}
+        if cfg.worker_token or "windows" in cfg.worker_fallback_order:
+            remote_targets.add("windows")
+        return sorted(remote_targets)
 
     def _effective_default_target() -> str:
-        if storage_adapter.mode == "local" and cfg.worker_default_target == "auto":
+        if storage_adapter.mode == "local" and cfg.worker_default_target == "auto" and not _supports_local_polling():
             return "local"
         return cfg.worker_default_target
 
@@ -417,42 +412,71 @@ def create_app(
             auto_grace_s=0.0,
             retry_backoff_s=0.0,
         )
-        if claimed_job is not None:
-            try:
-                spec, result_key = build_worker_job_spec(
-                    claimed_job,
-                    settings=cfg,
-                    storage=storage_adapter,
-                    remote_worker=True,
-                )
-                attempts = [list(a) for a in (claimed_job.dispatch_attempts or [])]
-                attempts.append([body.target, "claimed"])
-                job_repo.update_job(
-                    claimed_job.id,
-                    storage_result_key=result_key,
-                    dispatch_attempts=attempts,
-                    worker_env=None,
-                )
-            except Exception as exc:
-                job_repo.update_job(
-                    claimed_job.id,
-                    status=JobStatus.QUEUED,
-                    assigned_target=None,
-                    assigned_worker_id=None,
-                    worker_env=None,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=redact_text_urls(f"Failed to prepare worker I/O ({type(exc).__name__})"),
-                ) from None
-            env = spec.to_worker_env(target=body.target, device=body.device)
-            return JSONResponse({"job_id": claimed_job.id, "env": env})
-
-        legacy_claimed = job_repo.claim_next_queued_job(body.target, body.worker_id)
-        if legacy_claimed is None:
+        if claimed_job is None:
             return Response(status_code=204)
-        job_id, env = legacy_claimed
-        return JSONResponse({"job_id": job_id, "env": env})
+        try:
+            spec, result_key = build_worker_job_spec(
+                claimed_job,
+                settings=cfg,
+                storage=storage_adapter,
+                remote_worker=True,
+            )
+            attempts = [list(a) for a in (claimed_job.dispatch_attempts or [])]
+            attempts.append([body.target, "claimed"])
+            job_repo.update_job(
+                claimed_job.id,
+                storage_result_key=result_key,
+                dispatch_attempts=attempts,
+                worker_env=None,
+            )
+        except Exception as exc:
+            job_repo.update_job(
+                claimed_job.id,
+                status=JobStatus.QUEUED,
+                assigned_target=None,
+                assigned_worker_id=None,
+                worker_env=None,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=redact_text_urls(f"Failed to prepare worker I/O ({type(exc).__name__})"),
+            ) from None
+        env = spec.to_worker_env(target=body.target, device=body.device)
+        return JSONResponse({"job_id": claimed_job.id, "env": env})
+
+    @app.get("/api/worker/jobs/{job_id}/input")
+    def worker_download_local_input(job_id: str, exp: int, sig: str) -> FileResponse:
+        if not isinstance(storage_adapter, LocalDiskStorage) or not storage_adapter.verify_local_par(
+            job_id, "read", exp, sig
+        ):
+            raise HTTPException(status_code=403, detail="Invalid or expired local transfer signature")
+        job = job_repo.get_job(job_id)
+        if job is None or not job.storage_input_key:
+            raise HTTPException(status_code=404, detail="Input video not found")
+        input_path = storage_adapter.resolve_local_file(job.storage_input_key)
+        if not input_path.is_file():
+            raise HTTPException(status_code=404, detail="Input video file missing")
+        return FileResponse(input_path, media_type="application/octet-stream", filename=job.video_name)
+
+    @app.put("/api/worker/jobs/{job_id}/result")
+    async def worker_upload_local_result(job_id: str, exp: int, sig: str, request: Request) -> dict[str, Any]:
+        if not isinstance(storage_adapter, LocalDiskStorage) or not storage_adapter.verify_local_par(
+            job_id, "write", exp, sig
+        ):
+            raise HTTPException(status_code=403, detail="Invalid or expired local transfer signature")
+        job = job_repo.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        result_key = job.storage_result_key or f"results/{job_id}/result.tar"
+        try:
+            written = await storage_adapter.save_upload_stream(
+                result_key,
+                request.stream(),
+                max_bytes=cfg.max_upload_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {"ok": True, "bytes_written": written}
 
     @app.post("/api/worker/complete")
     def worker_complete(
@@ -463,6 +487,12 @@ def create_app(
         job = job_repo.get_job(body.job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
+        if body.status == "succeeded" and job.status in {JobStatus.PUBLISHING, JobStatus.DONE}:
+            return {"ok": True, "status": str(job.status)}
+        if job.status != JobStatus.RUNNING:
+            raise HTTPException(status_code=409, detail=f"Job is not running (status={job.status})")
+        if job.assigned_worker_id and job.assigned_worker_id != body.worker_id:
+            raise HTTPException(status_code=409, detail="Worker does not own this job")
         if body.status == "failed":
             safe_error = redact_text_urls(body.error or "Worker reported failure")
             updated = job_repo.update_job(
@@ -600,10 +630,24 @@ def create_app(
             raise HTTPException(status_code=429, detail="Daily job limit reached")
 
         chosen_target = body.target or job.requested_target or _effective_default_target()
-        if chosen_target == "auto" and storage_adapter.mode == "local":
-            chosen_target = "local"
-        if storage_adapter.mode == "local" and chosen_target != "local":
-            raise HTTPException(status_code=400, detail="Remote worker targets require cloud storage mode (STORAGE_MODE=oci)")
+        if storage_adapter.mode == "local":
+            if chosen_target == "auto":
+                if _supports_local_polling() and job_repo.has_online_worker(
+                    "windows", ttl_s=cfg.windows_heartbeat_ttl_s
+                ):
+                    chosen_target = "windows"
+                else:
+                    chosen_target = "local"
+            elif chosen_target == "windows" and not _supports_local_polling():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Local polling worker requires WORKER_TOKEN in STORAGE_MODE=local",
+                )
+            elif chosen_target not in {"local", "windows"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cloud worker targets (gcp/tencent) require STORAGE_MODE=oci",
+                )
 
         start_params = {
             "max_highlights": body.max_highlights,

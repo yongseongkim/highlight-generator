@@ -35,10 +35,6 @@ class JobRepository(Protocol):
 
     def count_started_jobs_since(self, since: datetime) -> int: ...
 
-    def enqueue_for_worker(self, job_id: str, target: str, worker_env: dict[str, str]) -> JobRecord: ...
-
-    def claim_next_queued_job(self, target: str, worker_id: str) -> tuple[str, dict[str, str]] | None: ...
-
     def claim_next_pending_job(
         self,
         *,
@@ -49,6 +45,8 @@ class JobRepository(Protocol):
         retry_backoff_s: float = 0.0,
         now: datetime | None = None,
     ) -> JobRecord | None: ...
+
+    def reclaim_stale_dispatching_jobs(self, *, max_age_s: float = 120.0, now: datetime | None = None) -> int: ...
 
     def upsert_heartbeat(
         self,
@@ -158,34 +156,6 @@ class InMemoryJobRepository:
             if j.created_at >= since and j.status not in draft_statuses
         )
 
-    def enqueue_for_worker(self, job_id: str, target: str, worker_env: dict[str, str]) -> JobRecord:
-        return self.update_job(
-            job_id,
-            assigned_target=target,
-            status=JobStatus.QUEUED,
-            worker_env=dict(worker_env),
-        )
-
-    def claim_next_queued_job(self, target: str, worker_id: str) -> tuple[str, dict[str, str]] | None:
-        with self._lock:
-            candidates = [
-                j
-                for j in self._jobs.values()
-                if j.status == JobStatus.QUEUED and j.assigned_target == target and j.worker_env is not None
-            ]
-            if not candidates:
-                return None
-            candidates.sort(key=lambda j: j.created_at)
-            chosen = candidates[0]
-            env = deepcopy(chosen.worker_env)
-            assert env is not None
-            # Clear short-lived PAR env vars from storage as soon as claimed.
-            chosen.status = JobStatus.RUNNING
-            chosen.assigned_worker_id = worker_id
-            chosen.worker_env = None
-            chosen.updated_at = self._clock()
-            return chosen.id, env
-
     def claim_next_pending_job(
         self,
         *,
@@ -225,6 +195,26 @@ class InMemoryJobRepository:
             chosen.worker_env = None
             chosen.updated_at = ts
             return deepcopy(chosen)
+
+    def reclaim_stale_dispatching_jobs(self, *, max_age_s: float = 120.0, now: datetime | None = None) -> int:
+        ts = now or self._clock()
+        cutoff = ts - timedelta(seconds=max(0.0, max_age_s))
+        reclaimed = 0
+        with self._lock:
+            for j in self._jobs.values():
+                if (
+                    j.status == JobStatus.RUNNING
+                    and j.assigned_target == "cloud_dispatching"
+                    and j.updated_at <= cutoff
+                ):
+                    j.status = JobStatus.QUEUED
+                    j.assigned_target = None
+                    j.assigned_worker_id = None
+                    j.remote_job_ref = None
+                    j.worker_env = None
+                    j.updated_at = ts
+                    reclaimed += 1
+        return reclaimed
 
     def upsert_heartbeat(
         self,

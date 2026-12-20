@@ -109,6 +109,13 @@ class BoundaryAndContractTests(unittest.TestCase):
                     f"{path.relative_to(REPO_ROOT)} must not import {full!r}",
                 )
 
+    def test_standalone_dispatcher_does_not_import_fastapi_or_web_app(self):
+        dispatcher_path = BACKEND_APP_DIR / "dispatcher.py"
+        self.assertTrue(dispatcher_path.is_file())
+        for root, full in _all_imports(dispatcher_path):
+            self.assertNotEqual(root, "fastapi", "app/dispatcher.py must stay decoupled from FastAPI")
+            self.assertNotEqual(full, "app.main", "app/dispatcher.py must not import app.main")
+
     def test_contract_constants_are_internally_consistent(self):
         self.assertIn(DEFAULT_SPORT, WORKER_SPORTS)
         self.assertIn(DEFAULT_DETAIL_BACKEND, WORKER_DETAIL_BACKENDS)

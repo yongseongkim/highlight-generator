@@ -32,7 +32,6 @@ from worker.contracts import (  # noqa: E402
     DEFAULT_MAX_HIGHLIGHTS,
 )
 from worker.dispatch import (  # noqa: E402
-    DispatchResult,
     GcpBatchConfig,
     GcpBatchDispatcher,
     LocalWorkerDispatcher,
@@ -73,37 +72,6 @@ def is_gcp_spot_unavailable_text(text: str) -> bool:
     if any(token in upper for token in _GCP_SPOT_UNAVAILABLE_TOKENS):
         return True
     return "ACCELERATOR" in upper and ("NOT AVAILABLE" in upper or "NOT FOUND" in upper or "DOES NOT EXIST" in upper)
-
-
-class PostgresWindowsDispatcher:
-    """Windows PC pull-queue dispatcher backed directly by PostgreSQL jobs & heartbeats."""
-
-    target = "windows"
-
-    def __init__(self, repo: JobRepository, *, heartbeat_ttl_s: float = 90.0, device: str = "cuda:0") -> None:
-        self.repo = repo
-        self.heartbeat_ttl_s = heartbeat_ttl_s
-        self.device = device
-
-    def is_available(self) -> bool:
-        return self.repo.has_online_worker(self.target, ttl_s=self.heartbeat_ttl_s)
-
-    def submit(self, spec: WorkerJobSpec) -> DispatchResult:
-        if not self.is_available():
-            raise TargetUnavailableError("No online Windows PC worker heartbeat")
-        if spec.input_file is not None:
-            raise ValueError("Windows remote worker requires input_par_url or youtube_url, not input_file")
-        if spec.result_par_url is None:
-            raise ValueError("Windows remote worker requires result_par_url")
-        env = spec.to_worker_env(target=self.target, device=self.device)
-        self.repo.enqueue_for_worker(spec.job_id, self.target, env)
-        return DispatchResult(
-            target=self.target,
-            job_id=spec.job_id,
-            status="queued",
-            remote_ref=f"windows-db-queue:{spec.job_id}",
-            payload={"summary": spec.to_redacted_summary()},
-        )
 
 
 class GcpBatchHttpClient:
@@ -290,14 +258,18 @@ class TencentCvmHttpClient:
 
 def build_worker_router(
     settings: Settings,
-    repo: JobRepository,
+    repo: JobRepository | None = None,
     *,
     local_command_runner=None,
     local_verify_checkpoints: bool = True,
     gcp_client: GcpBatchHttpClient | None = None,
     tencent_client: TencentCvmHttpClient | None = None,
 ) -> WorkerRouter:
-    """Assemble configured dispatchers for local, Windows PC, GCP Batch, and Tencent Spot."""
+    """Assemble configured push dispatchers for local, GCP Batch, and Tencent Spot.
+
+    Windows PC polling workers pull directly from PostgreSQL `QUEUED` rows via `/api/worker/claim`.
+    """
+    _ = repo
     dispatchers: dict[str, WorkerDispatcher] = {
         "local": LocalWorkerDispatcher(
             device=settings.local_worker_device,
@@ -305,11 +277,6 @@ def build_worker_router(
             python_executable=settings.local_worker_python or None,
             command_runner=local_command_runner,
             verify_checkpoints=local_verify_checkpoints,
-        ),
-        "windows": PostgresWindowsDispatcher(
-            repo,
-            heartbeat_ttl_s=settings.windows_heartbeat_ttl_s,
-            device="cuda:0",
         ),
     }
 
@@ -394,7 +361,8 @@ def build_worker_job_spec(
         motion_after=float(params.get("motion_after", 8.0)),
         seed_percentile=float(params.get("seed_percentile", 95.0)),
         allow_http=(
-            settings.public_base_url.startswith("http://127.0.0.1")
+            (storage.mode == "local" and settings.public_base_url.startswith("http://"))
+            or settings.public_base_url.startswith("http://127.0.0.1")
             or settings.public_base_url.startswith("http://localhost")
         ),
     )
@@ -491,13 +459,18 @@ class CloudJobDispatcher:
         if not configured_cloud:
             return None, False
 
+        now = self.clock()
+        self.repo.reclaim_stale_dispatching_jobs(
+            max_age_s=self.settings.cloud_dispatch_lease_s,
+            now=now,
+        )
+
         if self.repo.count_running_jobs() >= self.settings.max_concurrent_jobs:
             return None, False
         cloud_running = self.repo.count_running_jobs(targets=(*configured_cloud, "cloud_dispatching"))
         if cloud_running >= self.settings.max_cloud_concurrent_jobs:
             return None, False
 
-        now = self.clock()
         auto_cloud_order = self._auto_cloud_order()
         allowed_targets = list(configured_cloud)
         windows_online = False
