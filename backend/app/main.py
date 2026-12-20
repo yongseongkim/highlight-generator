@@ -783,6 +783,7 @@ def create_app(
         "apple-touch-icon.png": "image/png",
         "icon-192.png": "image/png",
         "icon-512.png": "image/png",
+        "icon-512-transparent.png": "image/png",
         "site.webmanifest": "application/manifest+json",
     }
     for filename, media_type in static_root_files.items():

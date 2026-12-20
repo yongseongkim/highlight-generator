@@ -803,6 +803,7 @@ class BackendApiEndToEndTests(unittest.TestCase):
             (dist / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (dist / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (dist / "icon-512.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (dist / "icon-512-transparent.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (dist / "site.webmanifest").write_text('{"name":"Highlight Generator"}', encoding="utf-8")
             (dist / "secret.txt").write_text("should-not-be-served", encoding="utf-8")
 
@@ -829,6 +830,7 @@ class BackendApiEndToEndTests(unittest.TestCase):
                     "/apple-touch-icon.png": "image/png",
                     "/icon-192.png": "image/png",
                     "/icon-512.png": "image/png",
+                    "/icon-512-transparent.png": "image/png",
                     "/site.webmanifest": "application/manifest+json",
                 }
                 for route, expected_mime in expected_root_files.items():

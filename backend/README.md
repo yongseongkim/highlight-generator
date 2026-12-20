@@ -71,7 +71,7 @@ PyTorch·CUDA·OpenCV 의존성을 전혀 포함하지 않으며, `frontend/dist
 | 인증 · 상태 | `GET /api/health`, `GET /api/me`, `GET /auth/login`, `GET /auth/callback`, `POST /auth/logout` | 세션 확인, Google OAuth 로그인·콜백, 로그아웃 |
 | 작업 관리 | `POST /api/jobs`, `PUT /api/jobs/{id}/upload`, `POST /api/jobs/{id}/uploaded`, `GET /api/jobs/{id}/preview.jpg`, `POST /api/jobs/{id}/start`, `POST /api/jobs/{id}/reel`, `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/files/{path}` | 업로드·미리보기·코트 제출·커스텀 합본 생성·목록 조회·로컬 결과 다운로드 |
 | 워커 관리 | `GET /api/workers`, `POST /api/worker/heartbeat`, `POST /api/worker/claim`, `POST /api/worker/complete`, `GET /api/worker/jobs/{id}/input`, `PUT /api/worker/jobs/{id}/result` | 워커 온라인 상태 조회, 아웃바운드 폴링, 로컬 서명 전송(`STORAGE_MODE=local`) |
-| 정적 프론트엔드 | `GET /`, `/assets/*`, `/favicon.svg`, `/favicon.ico`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, `/site.webmanifest` | `frontend/dist/` 빌드 산출물과 허용 목록 루트 아이콘·매니페스트 Same-Origin 서빙 |
+| 정적 프론트엔드 | `GET /`, `/assets/*`, `/favicon.svg`, `/favicon.ico`, `/apple-touch-icon.png`, `/icon-192.png`, `/icon-512.png`, `/icon-512-transparent.png`, `/site.webmanifest` | `frontend/dist/` 빌드 산출물과 허용 목록 루트 아이콘·매니페스트 Same-Origin 서빙 |
 
 ---
 

@@ -11,7 +11,7 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 
 | 파일 | 역할 |
 | --- | --- |
-| `public/` | S자 필름 브랜드 아이콘 자산(투명 배경 파비콘 `favicon.svg`·`favicon.ico`, 순백 여백 앱 아이콘 `apple-touch-icon.png`·`icon-192.png`·`icon-512.png`, `site.webmanifest`) |
+| `public/` | S자 필름 브랜드 아이콘 자산(투명 배경 파비콘·로고 `favicon.svg`·`favicon.ico`·`icon-512-transparent.png`, 순백 여백 앱 아이콘 `apple-touch-icon.png`·`icon-192.png`·`icon-512.png`, `site.webmanifest`) |
 | `index.html` | SVG·ICO 파비콘, Apple Touch 아이콘, Web App Manifest, `theme-color` 메타 태그 연결 |
 | `src/App.tsx` | 초기 `GET /api/me` 세션 확인, Google 로그인 화면(`/auth/login`), 상단 상태 바(모드·Windows PC 온라인 배지), 작업/워커 자동 폴링 |
 | `src/api.ts` | Same-Origin JSON 요청 헬퍼, `XMLHttpRequest` 기반 진행률 포함 `PUT` 업로드(`uploadVideoWithProgress`) |
@@ -50,8 +50,8 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 
 - 에메랄드–스카이 블루 그라데이션의 S자 필름과 중앙 메인 하이라이트 클립(`▶`) 심볼을 브랜드 아이콘으로 사용합니다.
 - 홈 화면과 PWA 앱 아이콘(`public/apple-touch-icon.png` 180px, `public/icon-192.png`, `public/icon-512.png`)만 마스크 크롭에 대응하도록 순백(`#FFFFFF`) 여백 배경을 유지합니다.
-- 브라우저 파비콘(`public/favicon.svg`, `public/favicon.ico` 16·32·48px), UI 브랜드 마크(`BrandMark.tsx`), README는 배경과 테두리 없이 중앙 심볼만 투명 배경으로 렌더링합니다.
-- `npm run build` 시 `public/` 자산이 `frontend/dist/` 루트로 복사되어 `backend/app/main.py`의 허용 목록 정적 라우트 6종으로 Same-Origin 서빙됩니다.
+- 브라우저 파비콘(`public/favicon.svg`, `public/favicon.ico` 16·32·48px), 투명 로고 PNG(`public/icon-512-transparent.png` 512px), UI 브랜드 마크(`BrandMark.tsx`), README는 배경과 테두리 없이 중앙 심볼만 투명 배경으로 렌더링합니다.
+- `npm run build` 시 `public/` 자산이 `frontend/dist/` 루트로 복사되어 `backend/app/main.py`의 허용 목록 정적 라우트 7종으로 Same-Origin 서빙됩니다.
 
 ---
 
