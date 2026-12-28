@@ -116,7 +116,21 @@
 
 ## 실행 방법
 
-### 1. 로컬 개발: 백엔드 + 폴링 워커 분리 실행 (권장 · 운영과 동일 구조)
+### 1. 로컬 빠른 실행 (`uv run dev` · `uv run dashboard` · `uv run worker`)
+
+`uv sync --frozen`을 한 번 실행해 두면 Docker PostgreSQL 기동, 프론트엔드 빌드(`frontend/dist`), 백엔드 서버, 로컬 폴링 워커를 프리셋 명령어로 바로 띄울 수 있습니다.
+`backend/.env`가 없어도 로컬 개발 기본값(`AUTH_MODE=local`, `STORAGE_MODE=local`, `PUBLISHER_MODE=local`, `WORKER_TOKEN=dev-worker-token`)을 자동으로 채우며, `backend/.env`나 셸 환경 변수가 있으면 그 값을 우선 적용합니다.
+
+| 테스트 환경 | 실행 명령어 | 동작 |
+| --- | --- | --- |
+| Mac 또는 Windows/WSL 한 대에서 전체 실행 | `uv run dev` | DB·프론트·백엔드·로컬 워커를 한 터미널에서 동시에 띄웁니다(OS 자동 감지: Mac `mps`, PC/WSL `cuda:0`). |
+| 대시보드와 워커를 터미널 2개로 분리 실행 | 터미널 1: `uv run dashboard`<br>터미널 2: `uv run worker --option pc` | `--option`으로 `mac`, `pc`, `wsl`, `auto` 워커 프리셋을 고릅니다(`--profile`과 동일). |
+| Mac 대시보드 + 같은 LAN의 Windows/WSL PC 워커 | Mac: `uv run dashboard --option lan`<br>PC/WSL: `uv run worker --option pc --backend-url http://<LAN_IP>:8000 --allow-http` | 대시보드가 `0.0.0.0:8000`에 바인딩하고 LAN IP를 `PUBLIC_BASE_URL`로 설정합니다. |
+| 로컬 대시보드 + 클라우드 Spot(GCP·Tencent) | `uv run dashboard --option spot` (또는 `uv run dev --option spot`) | `STORAGE_MODE=oci`와 Spot 설정을 사전 검사하고 로컬 UI에서 Spot 작업을 제출합니다(하이브리드 테스트 시 `--with-worker` 추가). |
+
+프론트엔드 코드를 수정하며 개발할 때는 `--watch-web` 옵션을 붙이면 `vite build --watch`가 함께 실행되어 `http://127.0.0.1:8000` Same-Origin 환경에서 바로 반영됩니다.
+
+### 2. 로컬 개발 수동 실행: 백엔드 + 폴링 워커 분리 실행 (운영과 동일 구조)
 
 클라우드 계정(OCI·GCP·Google Drive) 없이도 운영과 같은 `localhost` 폴링 구조로 전체 웹 흐름을 실행할 수 있습니다.
 
@@ -184,7 +198,7 @@ uv run python -m worker.poll_agent \
    워커가 꺼져 있어도 작업이 `집 PC 대기 중 (무료)` 상태로 DB에 쌓이고, 워커를 켜면 즉시 가져가 처리한 뒤 결과를 로컬에 발행합니다.
    같은 공유기의 다른 PC(예: Mac 백엔드 + Windows RTX 워커)로 붙일 때는 `PUBLIC_BASE_URL=http://<백엔드_LAN_IP>:8000`으로 두고 워커에 `--allow-http`를 추가합니다.
 
-### 2. 로컬 단일 프로세스 간편 실행 (`target=local`)
+### 3. 로컬 단일 프로세스 간편 실행 (`target=local`)
 
 폴링 워커 터미널을 따로 띄우지 않고 한 프로세스에서 바로 돌리려면 `backend/.env`를 아래처럼 설정합니다.
 
@@ -197,7 +211,7 @@ LOCAL_WORKER_DEVICE=mps   # Windows NVIDIA GPU는 cuda:0
 
 이후 위 1단계·3단계처럼 PostgreSQL과 `uvicorn`만 띄우고 `http://127.0.0.1:8000`에서 바로 실행합니다.
 
-### 3. 운영 배포: 클라우드 백엔드 + 집 Windows PC / GCP Spot 연결
+### 4. 운영 배포: 클라우드 백엔드 + 집 Windows PC / GCP Spot 연결
 
 운영 환경에서는 백엔드만 프로덕션 도메인(`https://<YOUR_DOMAIN>`)과 OCI Object Storage(`STORAGE_MODE=oci`)·비공개 Google Drive(`PUBLISHER_MODE=gdrive`)로 두고, 집 Windows PC 워커는 `--backend-url`과 `--worker-token`만 운영 값으로 바꿔 실행합니다.
 
@@ -231,7 +245,7 @@ uv run python -m worker.poll_agent `
 
 세부 운영 설정(OCI 버킷 CORS, Google OAuth, 본인 Drive `drive.file` Refresh Token 발급, GCP Batch Spot 이미지 빌드)은 [backend/README.md](backend/README.md)와 [worker/README.md](worker/README.md)를 참고하세요.
 
-### 4. 로컬 CLI로 영상 직접 분석 (웹·DB 없이)
+### 5. 로컬 CLI로 영상 직접 분석 (웹·DB 없이)
 
 ```sh
 uv sync --frozen
