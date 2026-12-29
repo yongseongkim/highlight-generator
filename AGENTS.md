@@ -7,6 +7,7 @@ Prefer `benchmark/*.md` summaries over generated logs/media, and keep run logs i
 ## Commands
 
 - Root / worker install: `uv sync --frozen`
+- Local stack launchers: `uv run dev` (all-in-one), `uv run dashboard` (`--option local|lan|spot`), `uv run worker` (`--option auto|mac|pc|wsl`)
 - Core & worker tests (no model inference): `uv run python -m unittest discover -s tests -v`
 - Backend tests: `PYTHONPATH=. uv run --directory backend python -m unittest discover -s tests -v`
 - Frontend checks: `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, `npm --prefix frontend run build`

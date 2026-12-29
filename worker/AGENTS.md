@@ -9,6 +9,7 @@ in `../docs/specs/`; benchmark summaries in `../benchmark/`.
 - Install (repo root): `uv sync --frozen`
 - Behavior tests (no GPU/model inference): `uv run python -m unittest discover -s tests -v`
 - CLI details: `uv run highlight-plays --help` (also `pose`, `detect`, `court`, `patterns`, `discover`, `fusion`, `model-import`).
+- Local stack launchers: `uv run dev --help`, `uv run dashboard --help`, `uv run worker --help`.
 - Worker runner / agent: `uv run python -m worker.run_job --help`, `uv run python -m worker.poll_agent --help`.
 
 ## Code map
@@ -42,6 +43,7 @@ stay free of heavy imports so `backend/` imports `worker/*.py` cleanly).
 | `run_job.py`, `packaging.py` | Single-job runner (PAR/YouTube/local), court pre-validation, `result.tar` + `worker_manifest.json` |
 | `par_io.py`, `youtube.py` | Streaming PAR HTTP GET/PUT with token redaction/retries; non-AV1 `yt-dlp` download |
 | `dispatch.py`, `poll_agent.py` | `WorkerJobSpec`, `local`/`windows`/`gcp` (multi-region L4→T4 Spot plan)/`tencent` dispatchers + `WorkerRouter`, Windows outbound pull agent |
+| `dev.py` | Stdlib-only local launchers (`uv run dev`, `uv run dashboard`, `uv run worker`) with `mac`/`pc`/`wsl`/`lan`/`spot` presets |
 | `Dockerfile`, `scripts/build_and_push.sh` | CUDA 12.8 pre-baked container (`NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`) |
 
 `../benchmark/scripts/` (`benchmark_pose.py`, `benchmark_patterns.py`,

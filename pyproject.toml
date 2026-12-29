@@ -21,6 +21,9 @@ dependencies = [
 ]
 
 [project.scripts]
+dev = "worker.dev:main_dev"
+dashboard = "worker.dev:main_dashboard"
+worker = "worker.dev:main_worker"
 highlight-pose = "worker.highlight.extract_pose:main"
 highlight-detect = "worker.highlight.detect:main"
 highlight-court = "worker.highlight.court:main"
