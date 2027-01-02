@@ -7,9 +7,10 @@ import cv2
 import numpy as np
 
 from worker.highlight.activity import activity_events
-from worker.highlight.game_units import SportEvent, badminton_units, rank_units, scoring_units
+from worker.highlight.game_units import GameUnit, SportEvent, badminton_units, rank_units, scoring_units
 from worker.highlight.pattern_signals import Action
-from worker.highlight.plays import main as plays_main, read_events
+from worker.highlight.patterns import ClipExporter, export_thumbnails
+from worker.highlight.plays import main as plays_main, read_events, resolve_candidate_thumbnail_time, write_review
 
 
 def event(time, kind, court="main", verified=True, **kwargs):
@@ -186,6 +187,131 @@ class ActivityAndInputTests(unittest.TestCase):
             SportEvent(1, "serve", confidence=1.5)
         with self.assertRaises(ValueError):
             SportEvent(1, "serve", verified="false")
+
+    def test_thumbnail_time_resolution_extraction_and_review_html_badges(self):
+        motion_unit = GameUnit(
+            "badminton",
+            "motion_candidate",
+            10.0,
+            20.0,
+            9.5,
+            20.5,
+            "motion_window",
+            "motion_window",
+            False,
+            False,
+            "main",
+            [
+                SportEvent(12.0, "motion_peak", data={"energy": 0.4}),
+                SportEvent(16.2, "motion_peak", data={"energy": 0.95}),
+            ],
+        )
+        t_motion, src_motion = resolve_candidate_thumbnail_time(motion_unit)
+        self.assertAlmostEqual(t_motion, 16.2, places=2)
+        self.assertEqual(src_motion, "motion_peak")
+
+        scoring_unit = GameUnit(
+            "basketball",
+            "scoring_play",
+            30.0,
+            38.0,
+            30.0,
+            41.0,
+            "lead_up_context",
+            "basket_made",
+            False,
+            True,
+            "main",
+            [SportEvent(38.0, "basket_made", verified=True)],
+        )
+        t_score, src_score = resolve_candidate_thumbnail_time(scoring_unit)
+        self.assertAlmostEqual(t_score, 38.0, places=2)
+        self.assertEqual(src_score, "event_peak")
+
+        fallback_unit = GameUnit(
+            "badminton",
+            "rally_candidate",
+            5.0,
+            11.0,
+            4.5,
+            11.5,
+            "activity_start",
+            "activity_pause",
+            False,
+            False,
+            "main",
+            [],
+        )
+        t_mid, src_mid = resolve_candidate_thumbnail_time(fallback_unit)
+        self.assertAlmostEqual(t_mid, 8.0, places=2)
+        self.assertEqual(src_mid, "midpoint_fallback")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video = root / "clip.mp4"
+            video.write_bytes(b"fake")
+            good_thumb = root / "clips" / "c001.jpg"
+            bad_thumb = root / "clips" / "c002.jpg"
+
+            def fake_runner(cmd, check=True):  # noqa: ARG001
+                out_path = Path(cmd[-1])
+                if out_path.name == "c002.jpg":
+                    raise OSError("ffmpeg failed")
+                out_path.write_bytes(b"\xff\xd8\xff\xd9")
+
+            exporter = ClipExporter(bundled_ffmpeg="ffmpeg", system_ffmpeg=None, runner=fake_runner)
+            written = export_thumbnails(exporter, [(video, 12.5, good_thumb), (video, 20.0, bad_thumb)], max_workers=1)
+            self.assertEqual(written, {good_thumb})
+            self.assertFalse(bad_thumb.exists())
+
+            review_path = root / "review.html"
+            write_review(
+                review_path,
+                {
+                    "mode": "motion_seed_expansion",
+                    "selected_units": [
+                        {
+                            "rank": 1,
+                            "recommended": True,
+                            "unit_type": "motion_candidate",
+                            "play_start_s": 10.0,
+                            "play_end_s": 20.0,
+                            "start_s": 9.5,
+                            "end_s": 20.5,
+                            "ranking_score": 1.25,
+                            "boundary_status": "estimated",
+                            "start_reason": "motion_window",
+                            "end_reason": "motion_window",
+                            "clip": "clips/c001.mp4",
+                            "thumbnail": "clips/c001.jpg",
+                            "events": [],
+                            "features": {},
+                        }
+                    ],
+                    "candidate_clips": [
+                        {
+                            "rank": 1,
+                            "recommended": True,
+                            "unit_type": "motion_candidate",
+                            "play_start_s": 10.0,
+                            "play_end_s": 20.0,
+                            "start_s": 9.5,
+                            "end_s": 20.5,
+                            "ranking_score": 1.25,
+                            "boundary_status": "estimated",
+                            "start_reason": "motion_window",
+                            "end_reason": "motion_window",
+                            "clip": "clips/c001.mp4",
+                            "thumbnail": "clips/c001.jpg",
+                            "events": [],
+                            "features": {},
+                        }
+                    ],
+                },
+            )
+            html_out = review_path.read_text(encoding="utf-8")
+            self.assertIn('poster="clips/c001.jpg"', html_out)
+            self.assertIn("ESTIMATED", html_out)
 
 
 if __name__ == "__main__":

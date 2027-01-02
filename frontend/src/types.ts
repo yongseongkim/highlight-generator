@@ -59,6 +59,13 @@ export interface CandidateClip {
   clip_url: string;
   debug_clip_url?: string | null;
   file_id?: string;
+  thumbnail_path?: string | null;
+  thumbnail_url?: string | null;
+  thumbnail_file_id?: string | null;
+  thumbnail_time_s?: number | null;
+  thumbnail_source?: string | null;
+  hidden?: boolean;
+  label?: string;
   unit_type: string;
   play_start_s: number;
   play_end_s: number;
@@ -176,5 +183,15 @@ export interface BuildCustomReelPayload {
 }
 
 export interface BuildCustomReelResponse extends CustomReelRecord {
+  job: JobRecord;
+}
+
+export interface CandidateAnnotationPatch {
+  id: string;
+  hidden?: boolean;
+  label?: string;
+}
+
+export interface UpdateCandidatesResponse {
   job: JobRecord;
 }

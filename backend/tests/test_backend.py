@@ -211,6 +211,66 @@ class PostgresRepositorySqlTests(unittest.TestCase):
         self.assertEqual(hb.worker_id, "win-1")
         self.assertTrue(repo.has_online_worker("windows", ttl_s=90.0))
 
+    def test_postgres_repo_locks_row_for_candidate_annotations(self) -> None:
+        executed: list[tuple[str, tuple | None]] = []
+        stored_result = {
+            "mode": "local",
+            "candidates": [{"id": "c001", "rank": 1, "hidden": False, "label": ""}],
+        }
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql: str, params=None) -> None:
+                executed.append((sql, params))
+
+            def fetchone(self):
+                last_sql, last_params = executed[-1]
+                if "SELECT publish_result FROM jobs WHERE id = %s FOR UPDATE" in last_sql:
+                    return (stored_result,)
+                if "UPDATE jobs SET publish_result = %s" in last_sql:
+                    now = datetime.now(timezone.utc)
+                    updated_payload = last_params[0].obj if hasattr(last_params[0], "obj") else last_params[0]
+                    return (
+                        "job-100", "owner@example.com", "Match", "upload",
+                        None, "match.mp4", "badminton", "sam3",
+                        "local", "local", None, None, "DONE", None, None, None,
+                        VALID_COURT, None, None, [], None, updated_payload, None, now, now,
+                    )
+                return None
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self) -> None:
+                return None
+
+        class FakePool:
+            def connection(self):
+                return FakeConn()
+
+            def close(self) -> None:
+                return None
+
+        repo = PostgresJobRepository("postgresql://unused", pool=FakePool())
+        updated = repo.update_candidate_annotations("job-100", {"c001": {"hidden": True, "label": " 오탐 "}})
+        self.assertIn("SELECT publish_result FROM jobs WHERE id = %s FOR UPDATE", executed[0][0])
+        self.assertIn("UPDATE jobs SET publish_result = %s", executed[1][0])
+        c1 = updated.publish_result["candidates"][0]
+        self.assertTrue(c1["hidden"])
+        self.assertEqual(c1["label"], "오탐")
+
 
 class AuthAndSecurityTests(unittest.TestCase):
     def test_session_token_tamper_expiry_and_allowlist_checks(self) -> None:
@@ -2031,6 +2091,201 @@ class BackendApiEndToEndTests(unittest.TestCase):
                 self.assertEqual(published_calls[0][1], tar_bytes)
                 self.assertFalse((root / "data" / "results" / job_id / "result.tar").exists())
                 self.assertFalse((root / "data" / "results" / job_id / "result.tar.part").exists())
+
+    def test_candidate_thumbnails_and_annotations_patch_endpoint_and_acl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tar_path = root / "with_thumbs.tar"
+            src = root / "src"
+            (src / "detect").mkdir(parents=True)
+            (src / "plays" / "clips").mkdir(parents=True)
+            (src / "court.json").write_text(json.dumps(VALID_COURT), encoding="utf-8")
+            (src / "detect" / "match_poses.npz").write_bytes(b"npz")
+            (src / "detect" / "match_highlights.json").write_text("{}", encoding="utf-8")
+            (src / "plays" / "match_plays.json").write_text("{}", encoding="utf-8")
+            (src / "plays" / "review.html").write_text("<html>ok</html>", encoding="utf-8")
+            (src / "plays" / "match_plays.mp4").write_bytes(b"reel")
+            (src / "plays" / "clips" / "c001.mp4").write_bytes(b"clip1")
+            (src / "plays" / "clips" / "c001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (src / "plays" / "clips" / "c002.mp4").write_bytes(b"clip2")
+            manifest = {
+                "schema_version": 1,
+                "job_id": "job-ann",
+                "reel": "plays/match_plays.mp4",
+                "clips": ["plays/clips/c001.mp4"],
+                "candidate_clips": [
+                    {
+                        "id": "c001",
+                        "rank": 1,
+                        "recommended": True,
+                        "path": "plays/clips/c001.mp4",
+                        "thumbnail_path": "plays/clips/c001.jpg",
+                        "thumbnail_time_s": 14.5,
+                        "thumbnail_source": "motion_peak",
+                        "unit_type": "motion_candidate",
+                        "play_start_s": 10.0,
+                        "play_end_s": 18.0,
+                        "start_s": 9.5,
+                        "end_s": 18.5,
+                        "duration_s": 9.0,
+                        "ranking_score": 1.4,
+                        "boundary_status": "estimated",
+                    },
+                    {
+                        "id": "c002",
+                        "rank": 2,
+                        "recommended": False,
+                        "path": "plays/clips/c002.mp4",
+                        "thumbnail_path": None,
+                        "unit_type": "motion_candidate",
+                        "play_start_s": 30.0,
+                        "play_end_s": 38.0,
+                        "start_s": 29.5,
+                        "end_s": 38.5,
+                        "duration_s": 9.0,
+                        "ranking_score": 0.9,
+                        "boundary_status": "estimated",
+                    },
+                ],
+                "review_html": "plays/review.html",
+                "plays_json": "plays/match_plays.json",
+                "poses_npz": "detect/match_poses.npz",
+                "highlights_json": "detect/match_highlights.json",
+                "court_json": "court.json",
+                "files": [
+                    {"path": "court.json", "size_bytes": 1, "sha256": "x"},
+                    {"path": "plays/clips/c001.mp4", "size_bytes": 5, "sha256": "x"},
+                    {"path": "plays/clips/c001.jpg", "size_bytes": 4, "sha256": "x"},
+                    {"path": "plays/clips/c002.mp4", "size_bytes": 5, "sha256": "x"},
+                ],
+            }
+            (src / "worker_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with tarfile.open(tar_path, mode="w") as archive:
+                for item in src.rglob("*"):
+                    if item.is_file():
+                        archive.add(item, arcname=str(item.relative_to(src)))
+
+            # Verify LocalFolderPublisher attaches thumbnail_url + default hidden/label
+            local_pub = LocalFolderPublisher(data_dir=root / "data", public_base_url="http://127.0.0.1:8000")
+            job = JobRecord(
+                id="job-ann",
+                requester_email="player@example.com",
+                title="Match",
+                source_type="upload",
+                video_name="match.mp4",
+                status=JobStatus.DONE,
+            )
+            _, publish_result = local_pub.publish(job, tar_path, root / "work")
+            c1, c2 = publish_result["candidates"]
+            self.assertEqual(c1["thumbnail_url"], "http://127.0.0.1:8000/api/jobs/job-ann/files/plays/clips/c001.jpg")
+            self.assertIsNone(c2["thumbnail_url"])
+            self.assertFalse(c1["hidden"])
+            self.assertEqual(c1["label"], "")
+
+            # Verify GoogleDrivePublisher uploads thumbnail into clips subfolder and sets thumbnail_url
+            uploaded_names: list[str] = []
+
+            def fake_drive_handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url.startswith("https://oauth2.googleapis.com/token"):
+                    return httpx.Response(200, json={"access_token": "tok"})
+                if "/upload/drive/v3/files" in url and request.method == "POST":
+                    body = json.loads(request.content.decode("utf-8"))
+                    uploaded_names.append(body["name"])
+                    fid = f"fid-{len(uploaded_names)}"
+                    return httpx.Response(200, headers={"Location": f"https://upload.local/{fid}"}, json={"id": fid})
+                if url.startswith("https://upload.local/"):
+                    fid = url.rsplit("/", 1)[-1]
+                    return httpx.Response(200, json={"id": fid, "webViewLink": f"https://drive.google.com/file/d/{fid}/view"})
+                if "/permissions" in url:
+                    return httpx.Response(200, json={"id": "perm-1"})
+                if "/drive/v3/files" in url and request.method == "POST":
+                    body = json.loads(request.content.decode("utf-8"))
+                    fid = "folder-clips" if body["name"] == "clips" else "folder-main"
+                    return httpx.Response(200, json={"id": fid, "webViewLink": f"https://drive.google.com/drive/folders/{fid}"})
+                raise AssertionError(f"Unexpected request: {request.method} {url}")
+
+            drive_settings = Settings.from_env({
+                "AUTH_MODE": "google",
+                "PUBLISHER_MODE": "gdrive",
+                "GDRIVE_CLIENT_ID": "cid",
+                "GDRIVE_CLIENT_SECRET": "sec",
+                "GDRIVE_REFRESH_TOKEN": "ref",
+                "OWNER_EMAIL": "owner@example.com",
+                "ALLOWED_EMAILS": "owner@example.com,player@example.com,other@example.com",
+                "SESSION_SECRET": "ann-secret",
+            })
+            with httpx.Client(transport=httpx.MockTransport(fake_drive_handler)) as mock_client:
+                drive_pub = GoogleDrivePublisher(drive_settings, http_client=mock_client)
+                _, drive_res = drive_pub.publish(job, tar_path, root / "work_drive")
+            self.assertIn("c001.jpg", uploaded_names)
+            dc1 = drive_res["candidates"][0]
+            self.assertTrue(dc1["thumbnail_file_id"].startswith("fid-"))
+            self.assertIn(dc1["thumbnail_file_id"], dc1["thumbnail_url"])
+
+            # Verify PATCH /api/jobs/{id}/candidates persistence, validation, and ACL
+            repo = InMemoryJobRepository()
+            job.publish_result = publish_result
+            repo.create_job(job)
+            pending_job = JobRecord(
+                id="job-pending",
+                requester_email="player@example.com",
+                title="Pending",
+                source_type="upload",
+                video_name="p.mp4",
+                status=JobStatus.QUEUED,
+            )
+            repo.create_job(pending_job)
+
+            app = create_app(settings=drive_settings, repo=repo, publisher=local_pub, run_local_in_background=False)
+            player_cookie = create_session_token(email="player@example.com", name="Player", secret="ann-secret", ttl_s=3600)
+            other_cookie = create_session_token(email="other@example.com", name="Other", secret="ann-secret", ttl_s=3600)
+
+            with TestClient(app) as client:
+                # Other user cannot annotate requester's job (403)
+                client.cookies.set("hl_session", other_cookie)
+                r_forbid = client.patch("/api/jobs/job-ann/candidates", json={"updates": [{"id": "c001", "hidden": True}]})
+                self.assertEqual(r_forbid.status_code, 403)
+
+                # Requester can annotate hidden + trimmed label
+                client.cookies.set("hl_session", player_cookie)
+                r_ok = client.patch(
+                    "/api/jobs/job-ann/candidates",
+                    json={"updates": [{"id": "c001", "label": "  결승 스매시  "}, {"id": "c002", "hidden": True}]},
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                updated_cands = {c["id"]: c for c in r_ok.json()["job"]["result"]["candidates"]}
+                self.assertEqual(updated_cands["c001"]["label"], "결승 스매시")
+                self.assertFalse(updated_cands["c001"]["hidden"])
+                self.assertTrue(updated_cands["c002"]["hidden"])
+
+                # Reloading GET /api/jobs/{id} returns persisted annotations
+                reloaded = client.get("/api/jobs/job-ann").json()["job"]["result"]["candidates"]
+                self.assertEqual({c["id"]: (c["hidden"], c["label"]) for c in reloaded}, {
+                    "c001": (False, "결승 스매시"),
+                    "c002": (True, ""),
+                })
+
+                # Validation errors: non-DONE job (409), unknown id (422), duplicate id (422), empty patch (422)
+                self.assertEqual(
+                    client.patch("/api/jobs/job-pending/candidates", json={"updates": [{"id": "c001", "hidden": True}]}).status_code,
+                    409,
+                )
+                self.assertEqual(
+                    client.patch("/api/jobs/job-ann/candidates", json={"updates": [{"id": "unknown", "hidden": True}]}).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    client.patch(
+                        "/api/jobs/job-ann/candidates",
+                        json={"updates": [{"id": "c001", "hidden": True}, {"id": "c001", "hidden": False}]},
+                    ).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    client.patch("/api/jobs/job-ann/candidates", json={"updates": [{"id": "c001"}]}).status_code,
+                    422,
+                )
 
 
 if __name__ == "__main__":

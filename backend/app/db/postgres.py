@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from app.db.repository import apply_candidate_annotations
 from app.models import ACTIVE_JOB_STATUSES, RUNNING_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord
 
 SCHEMA_PATH = Path(__file__).resolve().with_name("schema.sql")
@@ -242,6 +243,24 @@ class PostgresJobRepository:
                 ]
                 existing.insert(0, dict(reel_entry))
                 updated_result["custom_reels"] = existing[:max_items]
+                cur.execute(update_sql, (_wrap_jsonb(updated_result), job_id))
+                row = cur.fetchone()
+            conn.commit()
+        if row is None:
+            raise KeyError(f"Job not found: {job_id}")
+        return _row_to_job(row)
+
+    def update_candidate_annotations(self, job_id: str, updates: dict[str, dict[str, Any]]) -> JobRecord:
+        """Atomically update candidate `hidden` / `label` fields inside a row-locked transaction."""
+        select_sql = "SELECT publish_result FROM jobs WHERE id = %s FOR UPDATE"
+        update_sql = f"UPDATE jobs SET publish_result = %s, updated_at = NOW() WHERE id = %s RETURNING {_SELECT_JOB_COLUMNS}"
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(select_sql, (job_id,))
+                current = cur.fetchone()
+                if current is None:
+                    raise KeyError(f"Job not found: {job_id}")
+                updated_result = apply_candidate_annotations(current[0], updates)
                 cur.execute(update_sql, (_wrap_jsonb(updated_result), job_id))
                 row = cur.fetchone()
             conn.commit()

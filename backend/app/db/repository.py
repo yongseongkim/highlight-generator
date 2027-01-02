@@ -10,6 +10,32 @@ from typing import Any, Callable, Protocol
 from app.models import ACTIVE_JOB_STATUSES, RUNNING_JOB_STATUSES, JobRecord, JobStatus, WorkerHeartbeatRecord, utcnow
 
 
+def apply_candidate_annotations(
+    publish_result: dict[str, Any] | None,
+    updates: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate and apply `hidden` / `label` annotations onto published candidate metadata."""
+    if not updates:
+        raise ValueError("Provide at least one candidate annotation update")
+    updated_result = deepcopy(publish_result or {})
+    candidates = updated_result.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ValueError("Job has no published candidate clips available to annotate")
+
+    by_id = {str(c.get("id")): c for c in candidates if isinstance(c, dict) and c.get("id")}
+    missing = [cid for cid in updates if cid not in by_id]
+    if missing:
+        raise ValueError(f"Unknown candidate clip id(s): {', '.join(missing)}")
+
+    for cid, patch in updates.items():
+        cand = by_id[cid]
+        if "hidden" in patch and patch["hidden"] is not None:
+            cand["hidden"] = bool(patch["hidden"])
+        if "label" in patch and patch["label"] is not None:
+            cand["label"] = str(patch["label"]).strip()[:80]
+    return updated_result
+
+
 class JobRepository(Protocol):
     def init_schema(self) -> None: ...
 
@@ -24,6 +50,8 @@ class JobRepository(Protocol):
     def update_job(self, job_id: str, **fields: Any) -> JobRecord: ...
 
     def upsert_custom_reel(self, job_id: str, reel_entry: dict[str, Any], *, max_items: int = 20) -> JobRecord: ...
+
+    def update_candidate_annotations(self, job_id: str, updates: dict[str, dict[str, Any]]) -> JobRecord: ...
 
     def count_active_jobs(self) -> int: ...
 
@@ -127,6 +155,15 @@ class InMemoryJobRepository:
             updated_result["custom_reels"] = existing[:max_items]
             job.publish_result = updated_result
             job.updated_at = utcnow()
+            return deepcopy(job)
+
+    def update_candidate_annotations(self, job_id: str, updates: dict[str, dict[str, Any]]) -> JobRecord:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"Job not found: {job_id}")
+            job.publish_result = apply_candidate_annotations(job.publish_result, updates)
+            job.updated_at = self._clock()
             return deepcopy(job)
 
     def count_active_jobs(self) -> int:
