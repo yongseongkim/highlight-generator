@@ -39,10 +39,50 @@ from worker.highlight.game_units import (
 )
 from worker.highlight.motion import expand_seeds, find_seeds, motion_samples
 from worker.highlight.pattern_signals import highlight_candidates, mine_actions, sam_support
-from worker.highlight.patterns import ClipExporter, _reel, export_clips, load_evidence
+from worker.highlight.patterns import ClipExporter, _reel, export_clips, export_thumbnails, load_evidence
 from worker.highlight.pose import file_identity, load_poses
 from worker.highlight.shuttle import load_shuttle_evidence, reanalyze_shuttle_analysis
 from worker.highlight.vlm_rerank import VlmConfig, rerank_candidates_with_vlm
+
+
+def resolve_candidate_thumbnail_time(unit) -> tuple[float, str]:
+    """Choose a representative peak timestamp and source label inside a candidate clip.
+
+    Priority:
+    1. Explicit scoring/outcome event (`basket_made`, `goal`)
+    2. Highest-energy `motion_peak` event
+    3. Mid-play action event (`smash`, `hit`, `serve`)
+    4. Midpoint fallback between `play_start_s` and `play_end_s`
+    """
+    start_s = float(getattr(unit, "start_s", 0.0))
+    end_s = float(getattr(unit, "end_s", start_s))
+    play_start = float(getattr(unit, "play_start_s", start_s))
+    play_end = float(getattr(unit, "play_end_s", end_s))
+    hi = max(start_s, end_s - 0.05)
+
+    def _clamp(t: float) -> float:
+        return max(start_s, min(hi, float(t)))
+
+    events = list(getattr(unit, "events", None) or [])
+    outcomes = [e for e in events if getattr(e, "kind", None) in {"basket_made", "goal"}]
+    if outcomes:
+        return _clamp(outcomes[-1].time_s), "event_peak"
+
+    motion_peaks = [e for e in events if getattr(e, "kind", None) == "motion_peak"]
+    if motion_peaks:
+        best_peak = max(
+            motion_peaks,
+            key=lambda e: float((getattr(e, "data", None) or {}).get("energy", 0.0) or 0.0),
+        )
+        return _clamp(best_peak.time_s), "motion_peak"
+
+    action_events = [e for e in events if getattr(e, "kind", None) in {"smash", "hit", "serve"}]
+    if action_events:
+        mid = 0.5 * (play_start + play_end)
+        nearest = min(action_events, key=lambda e: abs(float(e.time_s) - mid))
+        return _clamp(nearest.time_s), "event_peak"
+
+    return _clamp(0.5 * (play_start + play_end)), "midpoint_fallback"
 
 
 def read_events(path: Path, video: Path, sport: str) -> list[SportEvent]:
@@ -91,7 +131,12 @@ def write_review(path: Path, report: dict) -> None:
     for idx, unit in enumerate(items, 1):
         rank = int(unit.get("rank", idx))
         recommended = bool(unit.get("recommended", True))
-        media = f'<video controls preload="none" src="{esc(unit["clip"], quote=True)}"></video>' if unit.get("clip") else ""
+        poster_attr = f' poster="{esc(unit["thumbnail"], quote=True)}"' if unit.get("thumbnail") else ""
+        media = (
+            f'<video controls preload="none"{poster_attr} src="{esc(unit["clip"], quote=True)}"></video>'
+            if unit.get("clip")
+            else ""
+        )
         debug_media = (
             f'<details><summary>Debug overlay (pose / shuttle / audio HUD)</summary>'
             f'<video controls preload="none" src="{esc(unit["debug_clip"], quote=True)}"></video></details>'
@@ -125,11 +170,20 @@ def write_review(path: Path, report: dict) -> None:
             )
         extra_html = f'<p class="meta">{" · ".join(extras)}</p>' if extras else ""
         rec_badge = '<span class="badge rec">추천</span>' if recommended else '<span class="badge">후보</span>'
+        b_status = str(unit.get("boundary_status", "estimated"))
+        boundary_badge = (
+            '<span class="badge verified">경계 확인</span>'
+            if b_status == "verified"
+            else '<span class="badge partial">일부 확인</span>'
+            if b_status == "partially_observed"
+            else '<span class="badge est">ESTIMATED · 추정 경계</span>'
+        )
         dur = max(0.0, float(unit["end_s"]) - float(unit["start_s"]))
         cards.append(
             f'<article class="card{" is-rec" if recommended else ""}" '
             f'data-rank="{rank}" data-chrono="{idx}" data-rec="{"1" if recommended else "0"}">'
             f'<h3>{rec_badge} <span class="badge score">#{rank}위 · {unit["ranking_score"]:.3f}</span> '
+            f'{boundary_badge} '
             f'{esc(unit["unit_type"])} · {unit["play_start_s"]:.2f}–{unit["play_end_s"]:.2f}s ({dur:.1f}s)</h3>'
             f'{media}{debug_media}'
             f'<p class="meta">Boundary: {esc(unit["boundary_status"])} ({esc(unit["start_reason"])} → {esc(unit["end_reason"])}) · '
@@ -180,6 +234,7 @@ def write_review(path: Path, report: dict) -> None:
         'h3{font-size:14.5px;margin:0 0 8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}'
         '.badge{font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:#242f3a;color:#9ab0c4}'
         '.badge.rec{background:#144a32;color:#7ef2b8}.badge.score{background:#1a3f63;color:#8fd3ff}'
+        '.badge.verified{background:#144a32;color:#7ef2b8}.badge.partial{background:#3b3216;color:#f6d365}.badge.est{background:#3d2515;color:#fdba74}'
         'video{width:100%;border-radius:8px;background:#000}p.meta{color:#9ab0c4;font-size:12.5px;margin:8px 0 0}'
         'details{margin-top:8px}summary{cursor:pointer;color:#6bc1ff;font-size:13px}'
         '</style>'
@@ -482,21 +537,29 @@ def main(argv: list[str] | None = None) -> None:
     )
     debug_elapsed = 0.0
     clip_jobs: list[tuple[Path, float, float, Path]] = []
+    thumb_jobs: list[tuple[Path, float, Path]] = []
+    thumb_window_map: list[tuple[dict, Path]] = []
     debug_jobs: list[tuple[object, Path, int]] = []
     for i, unit in enumerate(exported_pool, 1):
         is_recommended = id(unit) in selected_ids
         rank = rank_map.get(id(unit), i)
+        thumb_time_s, thumb_source = resolve_candidate_thumbnail_time(unit)
         window = {
             **asdict(unit),
             "id": f"c{i:03d}",
             "rank": rank,
             "recommended": is_recommended,
             "boundary_status": unit.boundary_status,
+            "thumbnail_time_s": round(thumb_time_s, 2),
+            "thumbnail_source": thumb_source,
         }
         if exporter is not None:
             clip = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}.mp4"
             clip_jobs.append((args.video, unit.start_s, unit.end_s, clip))
             window["clip"] = f"clips/{clip.name}"
+            thumb = clips_dir / f"{args.video.stem}_clip{i:03d}_{unit.unit_type}.jpg"
+            thumb_jobs.append((args.video, thumb_time_s, thumb))
+            thumb_window_map.append((window, thumb))
             if is_recommended:
                 clips.append(clip)
         if is_recommended:
@@ -509,6 +572,11 @@ def main(argv: list[str] | None = None) -> None:
         candidate_windows.append(window)
 
     export_workers = export_clips(exporter, clip_jobs) if (exporter is not None and clip_jobs) else 0
+    if exporter is not None and thumb_jobs:
+        written_thumbs = export_thumbnails(exporter, thumb_jobs)
+        for window, thumb in thumb_window_map:
+            if thumb in written_thumbs:
+                window["thumbnail"] = f"clips/{thumb.name}"
 
     if debug_renderer is not None and debug_jobs:
         t_dbg = time.perf_counter()

@@ -258,6 +258,79 @@ class ClipExporter:
             fallback_cmd = [fallback_bin, *base_prefix[1:], *fallback_flags, *suffix]
             self._runner(fallback_cmd, check=True)
 
+    def extract_thumbnail(
+        self,
+        video: Path,
+        time_s: float,
+        destination: Path,
+        *,
+        width: int = 640,
+    ) -> bool:
+        """Extract a single representative JPEG frame at `time_s` (best-effort)."""
+        if width < 32 or not math.isfinite(time_s):
+            raise ValueError("Thumbnail width must be >= 32 and time_s finite")
+        ffmpeg_bin, _, _ = self.resolve()
+        safe_time = max(0.0, float(time_s))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{safe_time:.6f}",
+            "-i",
+            str(video),
+            "-frames:v",
+            "1",
+            "-vf",
+            f"scale='min(iw,{int(width)})':-2",
+            "-q:v",
+            "4",
+            str(destination),
+        ]
+        try:
+            self._runner(cmd, check=True)
+        except (subprocess.CalledProcessError, OSError):
+            destination.unlink(missing_ok=True)
+            self._warn_once(
+                "thumbnail",
+                "[export] WARNING: representative thumbnail extraction failed for one or more clips; continuing without missing thumbnails",
+            )
+            return False
+        return destination.is_file() and destination.stat().st_size > 0
+
+
+def export_thumbnails(
+    exporter: ClipExporter,
+    jobs: list[tuple[Path, float, Path]],
+    *,
+    max_workers: int = 0,
+) -> set[Path]:
+    """Extract (video, time_s, destination) JPEG thumbnails with bounded parallelism.
+
+    Returns the set of destination paths that were successfully written.
+    """
+    if not jobs:
+        return set()
+    workers = recommended_export_workers(DEFAULT_VIDEO_ENCODER, len(jobs), max_workers)
+    succeeded: set[Path] = set()
+    if workers <= 1:
+        for video, time_s, destination in jobs:
+            if exporter.extract_thumbnail(video, time_s, destination):
+                succeeded.add(destination)
+        return succeeded
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(exporter.extract_thumbnail, video, time_s, destination): destination
+            for video, time_s, destination in jobs
+        }
+        for fut in as_completed(future_map):
+            dest = future_map[fut]
+            if fut.result():
+                succeeded.add(dest)
+    return succeeded
+
 
 def export_clips(
     exporter: ClipExporter,

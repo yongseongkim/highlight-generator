@@ -17,12 +17,12 @@ Vite + React + TypeScript 정적 웹 앱입니다.
 | `src/api.ts` | Same-Origin JSON 요청 헬퍼, `XMLHttpRequest` 기반 진행률 포함 `PUT` 업로드(`uploadVideoWithProgress`) |
 | `src/types.ts` | `backend/` API 계약에 맞춘 TypeScript 타입(`MeResponse`, `WorkersResponse`, `JobRecord`, `CourtConfig`) |
 | `src/courtGeometry.ts` | 코트 4꼭짓점 볼록성·최소 면적(0.5%)·네트 바닥 선 길이(5%) 클라이언트 검증과 YouTube 영상 ID 추출 |
-| `src/candidateSelection.ts` | 후보 클립 선택 프리셋, 순위·시간순 정렬, 필터링, 총 길이 집계 헬퍼 |
+| `src/candidateSelection.ts` | 후보 클립 선택 프리셋, 목표 길이(분) 재선정, 연속 재생 큐, 경계 배지, 숨김 필터·정렬·집계 헬퍼 |
 | `src/workerTargets.ts` | 로컬 전용 모드에서 원격·`auto` 대상을 숨기는 워커 대상 선택 목록 정리 |
 | `src/components/BrandMark.tsx` | 로그인·로딩·오류 카드와 상단 바에 배경·테두리 없이 S자 필름 심볼만 렌더링하는 인라인 SVG 마크 |
 | `src/components/CourtCanvas.tsx` | 미리보기 프레임(또는 YouTube 썸네일·로컬 참고 스크린샷) 위 클릭·드래그 코트 4점 + 네트 2점 Canvas 편집기 |
 | `src/components/NewJobWizard.tsx` | 2단계 작업 생성 마법사(영상 업로드·YouTube 입력 → 워커 선택·고급 옵션 → 코트 지정 → 분석 시작) |
-| `src/components/CandidatePicker.tsx` | 추천 배지가 표시된 후보 클립 그리드와 선택 조합 즉시 합본 생성(`POST /api/jobs/{id}/reel`) |
+| `src/components/CandidatePicker.tsx` | 통합 세그먼트 연속 재생 플레이어·경기 타임라인 마커·플로팅 PiP·목표 길이 재선택·썸네일 카드·오탐 숨김/라벨 저장(`PATCH /api/jobs/{id}/candidates`)·커스텀 합본 생성(`POST /api/jobs/{id}/reel`) |
 | `src/components/JobList.tsx` | 작업 상태·배정 워커·폴백 이력·코트 지정 재진입·합본/개별 클립/Google Drive/포즈 캐시 링크 표시 |
 | `src/*.test.ts` | Vitest 단위 테스트(`courtGeometry.test.ts`, `candidateSelection.test.ts`, `workerTargets.test.ts`) |
 

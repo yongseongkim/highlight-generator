@@ -93,6 +93,16 @@ class BuildCustomReelRequest(BaseModel):
     order: str = Field(default="chronological", pattern="^(chronological|selection)$")
 
 
+class CandidateAnnotationPatch(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    hidden: bool | None = None
+    label: str | None = Field(default=None, max_length=80)
+
+
+class UpdateCandidatesRequest(BaseModel):
+    updates: list[CandidateAnnotationPatch] = Field(..., min_length=1, max_length=MAX_CANDIDATE_CLIPS)
+
+
 class WorkerHeartbeatRequest(BaseModel):
     worker_id: str = Field(min_length=1, max_length=120)
     target: str = Field(default="windows", pattern="^windows$")
@@ -790,6 +800,35 @@ def create_app(
 
         updated = job_repo.upsert_custom_reel(job_id, reel_entry, max_items=20)
         return {**reel_entry, "job": updated.to_public_dict()}
+
+    @app.patch("/api/jobs/{job_id}/candidates")
+    def update_candidates(
+        job_id: str,
+        body: UpdateCandidatesRequest,
+        user: UserSession = Depends(current_user),
+    ) -> dict[str, Any]:
+        job = _check_job_access(job_repo.get_job(job_id), user)
+        if job.status != JobStatus.DONE or not job.publish_result:
+            raise HTTPException(status_code=409, detail="Candidate annotations require a completed job")
+        patch_map: dict[str, dict[str, Any]] = {}
+        for item in body.updates:
+            if item.id in patch_map:
+                raise HTTPException(status_code=422, detail=f"Duplicate candidate id in updates: {item.id}")
+            if item.hidden is None and item.label is None:
+                raise HTTPException(status_code=422, detail=f"Update for {item.id} must specify hidden or label")
+            patch: dict[str, Any] = {}
+            if item.hidden is not None:
+                patch["hidden"] = item.hidden
+            if item.label is not None:
+                patch["label"] = item.label
+            patch_map[item.id] = patch
+        try:
+            updated = job_repo.update_candidate_annotations(job_id, patch_map)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Job not found") from None
+        return {"job": updated.to_public_dict()}
 
     @app.get("/api/jobs/{job_id}/files/{file_path:path}")
     def download_local_result(job_id: str, file_path: str, user: UserSession = Depends(current_user)) -> FileResponse:

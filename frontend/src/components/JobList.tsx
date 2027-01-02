@@ -149,7 +149,7 @@ export function JobList({ me, jobs, onRefresh, onResumeCourt, onJobUpdated }: Jo
                         >
                           {pickerOpen
                             ? "장면 선택 닫기"
-                            : `장면 선택 · 커스텀 릴 (${candidates.length}개 후보)`}
+                            : `장면 선택 · 연속 재생 (${candidates.filter((c) => !c.hidden).length}개 후보)`}
                         </button>
                       )}
                       {job.result.folder_url && (

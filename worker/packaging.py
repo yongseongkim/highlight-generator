@@ -188,12 +188,20 @@ def collect_output_files(
                 _add_member(d_arc, d_path)
                 debug_clip_arc = d_arc
 
+        thumb_arc: str | None = None
+        if unit.get("thumbnail"):
+            t_arc, t_path = _resolve_plays_relpath(plays_dir, str(unit["thumbnail"]))
+            if t_path.is_file():
+                _add_member(t_arc, t_path)
+                thumb_arc = t_arc
+
         recommended = bool(unit.get("recommended", True))
         if recommended:
             clip_arcs.append(clip_arc)
         feats = unit.get("features") or {}
         start_s = float(unit.get("start_s", 0.0))
         end_s = float(unit.get("end_s", 0.0))
+        thumb_time_raw = unit.get("thumbnail_time_s")
         candidate_clips_meta.append({
             "id": str(unit.get("id") or f"c{idx:03d}"),
             "rank": int(unit.get("rank", idx)),
@@ -201,6 +209,9 @@ def collect_output_files(
             "path": clip_arc,
             "clip_name": clip_path.name,
             "debug_path": debug_clip_arc,
+            "thumbnail_path": thumb_arc,
+            "thumbnail_time_s": round(float(thumb_time_raw), 2) if _is_finite_number(thumb_time_raw) else None,
+            "thumbnail_source": str(unit["thumbnail_source"]) if unit.get("thumbnail_source") else None,
             "unit_type": str(unit.get("unit_type", "motion_candidate")),
             "play_start_s": round(float(unit.get("play_start_s", start_s)), 2),
             "play_end_s": round(float(unit.get("play_end_s", end_s)), 2),

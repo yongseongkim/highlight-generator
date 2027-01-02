@@ -197,10 +197,17 @@ class LocalFolderPublisher:
             debug_url = None
             if debug_rel and _resolve_contained_path(target_dir, str(debug_rel)).is_file():
                 debug_url = f"{base}/{debug_rel}"
+            thumb_rel = item.get("thumbnail_path")
+            thumb_url = None
+            if thumb_rel and _resolve_contained_path(target_dir, str(thumb_rel)).is_file():
+                thumb_url = f"{base}/{thumb_rel}"
             candidates.append({
                 **item,
                 "clip_url": f"{base}/{rel}",
                 "debug_clip_url": debug_url,
+                "thumbnail_url": thumb_url,
+                "hidden": bool(item.get("hidden", False)),
+                "label": str(item.get("label", "") or ""),
             })
         publish_result = {
             "mode": self.mode,
@@ -417,11 +424,22 @@ class GoogleDrivePublisher:
             if rel not in uploaded_urls:
                 continue
             debug_rel = item.get("debug_path")
+            thumb_rel = item.get("thumbnail_path")
+            thumb_file_id = uploaded_ids.get(str(thumb_rel)) if thumb_rel else None
+            thumb_url = (
+                f"https://drive.google.com/thumbnail?id={thumb_file_id}&sz=w640"
+                if thumb_file_id
+                else None
+            )
             candidates.append({
                 **item,
                 "clip_url": uploaded_urls[rel],
                 "file_id": uploaded_ids[rel],
                 "debug_clip_url": uploaded_urls.get(debug_rel) if debug_rel else None,
+                "thumbnail_file_id": thumb_file_id,
+                "thumbnail_url": thumb_url,
+                "hidden": bool(item.get("hidden", False)),
+                "label": str(item.get("label", "") or ""),
             })
         publish_result: dict[str, Any] = {
             "mode": self.mode,

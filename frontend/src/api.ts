@@ -1,11 +1,13 @@
 import type {
   BuildCustomReelPayload,
   BuildCustomReelResponse,
+  CandidateAnnotationPatch,
   CreateJobPayload,
   CreateJobResponse,
   JobRecord,
   MeResponse,
   StartJobPayload,
+  UpdateCandidatesResponse,
   WorkersResponse,
 } from "./types";
 
@@ -108,6 +110,20 @@ export function buildCustomReel(
       body: JSON.stringify(payload),
     },
   );
+}
+
+export async function updateCandidateAnnotations(
+  jobId: string,
+  updates: CandidateAnnotationPatch[],
+): Promise<JobRecord> {
+  const data = await requestJson<UpdateCandidatesResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/candidates`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ updates }),
+    },
+  );
+  return data.job;
 }
 
 /**

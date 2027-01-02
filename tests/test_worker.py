@@ -25,7 +25,7 @@ from worker.dispatch import (
     WorkerJobSpec,
     WorkerRouter,
 )
-from worker.packaging import validate_court_config
+from worker.packaging import collect_output_files, validate_court_config
 from worker.par_io import TransferError, download_file, redact_url, upload_file, validate_par_url
 from worker.poll_agent import parse_agent_config, redact_text_urls, run_poll_once
 from worker.run_job import (
@@ -418,6 +418,79 @@ class WorkerTransferAndPipelineTests(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(member_bytes).hexdigest(), entry["sha256"])
 
             self.assertEqual(manifest["selected_unit_count"], 1)
+
+    def test_collect_output_files_includes_candidate_thumbnails_and_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            court = root / "court.json"
+            detect_dir = root / "detect"
+            plays_dir = root / "plays"
+            clips_dir = plays_dir / "clips"
+            detect_dir.mkdir()
+            clips_dir.mkdir(parents=True)
+            court.write_text(json.dumps(VALID_COURT), encoding="utf-8")
+            (detect_dir / "match_poses.npz").write_bytes(b"npz")
+            (detect_dir / "match_highlights.json").write_text("{}", encoding="utf-8")
+            (plays_dir / "review.html").write_text("<html></html>", encoding="utf-8")
+            (clips_dir / "match_clip001.mp4").write_bytes(b"mp4")
+            (clips_dir / "match_clip001.jpg").write_bytes(b"jpg")
+            (plays_dir / "match_plays.json").write_text(
+                json.dumps({
+                    "candidate_clips": [
+                        {
+                            "id": "c001",
+                            "rank": 1,
+                            "recommended": True,
+                            "clip": "clips/match_clip001.mp4",
+                            "thumbnail": "clips/match_clip001.jpg",
+                            "thumbnail_time_s": 14.25,
+                            "thumbnail_source": "motion_peak",
+                            "start_s": 10.0,
+                            "end_s": 18.0,
+                            "play_start_s": 10.5,
+                            "play_end_s": 17.5,
+                            "ranking_score": 1.32,
+                            "boundary_status": "estimated",
+                        }
+                    ],
+                    "selected_units": [{"id": "c001"}],
+                }),
+                encoding="utf-8",
+            )
+            members, summary = collect_output_files(
+                video_stem="match",
+                court_path=court,
+                detect_dir=detect_dir,
+                plays_dir=plays_dir,
+            )
+            arcnames = {arc for arc, _ in members}
+            self.assertIn("plays/clips/match_clip001.jpg", arcnames)
+            cand = summary["candidate_clips"][0]
+            self.assertEqual(cand["thumbnail_path"], "plays/clips/match_clip001.jpg")
+            self.assertEqual(cand["thumbnail_time_s"], 14.25)
+            self.assertEqual(cand["thumbnail_source"], "motion_peak")
+
+            # Traversal thumbnail path must fail fast
+            (plays_dir / "match_plays.json").write_text(
+                json.dumps({
+                    "candidate_clips": [
+                        {
+                            "id": "c001",
+                            "clip": "clips/match_clip001.mp4",
+                            "thumbnail": "../court.json",
+                        }
+                    ],
+                    "selected_units": [],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                collect_output_files(
+                    video_stem="match",
+                    court_path=court,
+                    detect_dir=detect_dir,
+                    plays_dir=plays_dir,
+                )
 
     def test_chunked_upload_splits_by_query_hint_and_retries_single_chunk(self) -> None:
         recorded: list[tuple[dict[str, str], bytes]] = []
